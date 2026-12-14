@@ -1,0 +1,21 @@
+{
+    "entry": [
+        "src/main.ts"
+    ],
+    "project": [
+        "src/**/*.ts",
+        "lib/**/*.ts"
+    ],
+    "ignoreDependencies": [
+        "@nestjs/cli",
+        "@nestjs/schematics",
+        "ts-node",
+        "tsconfig-paths",
+        "ts-loader",
+        "source-map-support",
+        "pino-pretty"
+    ],
+    "rules": {
+        "enumMembers": "off"
+    }
+}

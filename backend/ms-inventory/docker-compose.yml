@@ -1,0 +1,27 @@
+# Se puede levantar solo (docker compose up -d --build) con la infraestructura ya arriba,
+# o junto con todo desde backend/docker-compose.yml.
+services:
+  ms-inventory:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sgit-ms-inventory
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      TZ: America/Guayaquil
+      MS_INVENTORY_HOST: 0.0.0.0
+      MS_CATALOG_HOST: ms-catalog
+      MS_ORGANIZATION_HOST: ms-organization
+      MS_AUDIT_HOST: ms-audit
+      DB_HOST: db
+      DB_PORT: 5432
+    ports:
+      - "${MS_INVENTORY_PORT:-30003}:${MS_INVENTORY_PORT:-30003}"
+    restart: unless-stopped
+
+# Red compartida con la infraestructura (backend/docker-compose.yml) y los demás servicios
+networks:
+  default:
+    name: sgit-net

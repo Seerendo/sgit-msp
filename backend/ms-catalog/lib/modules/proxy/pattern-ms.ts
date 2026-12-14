@@ -1,0 +1,15 @@
+export enum CatalogPattern {
+    CAT_CATALOGS_LIST = 'CAT_CATALOGS_LIST',
+    CAT_ITEMS_LIST = 'CAT_ITEMS_LIST',
+    CAT_ITEM_CREATE = 'CAT_ITEM_CREATE',
+    CAT_ITEM_UPDATE = 'CAT_ITEM_UPDATE',
+    CAT_ITEMS_VALIDATE = 'CAT_ITEMS_VALIDATE',
+    // Solicitudes de cambio a catálogos institucionales (ADM-04)
+    CAT_REQUEST_CREATE = 'CAT_REQUEST_CREATE',
+    CAT_REQUESTS_LIST = 'CAT_REQUESTS_LIST',
+    CAT_REQUEST_RESOLVE = 'CAT_REQUEST_RESOLVE',
+}
+
+export enum AuditPattern {
+    AUD_RECORD = 'AUD_RECORD',
+}

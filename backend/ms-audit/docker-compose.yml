@@ -1,0 +1,24 @@
+# Se puede levantar solo (docker compose up -d --build) con la infraestructura ya arriba,
+# o junto con todo desde backend/docker-compose.yml.
+services:
+  ms-audit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sgit-ms-audit
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      TZ: America/Guayaquil
+      MS_AUDIT_HOST: 0.0.0.0
+      DB_HOST: db
+      DB_PORT: 5432
+    ports:
+      - "${MS_AUDIT_PORT:-30004}:${MS_AUDIT_PORT:-30004}"
+    restart: unless-stopped
+
+# Red compartida con la infraestructura (backend/docker-compose.yml) y los demás servicios
+networks:
+  default:
+    name: sgit-net

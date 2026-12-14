@@ -1,0 +1,93 @@
+# SGIT-MSP: orquestación completa del backend.
+#
+#   docker compose up -d --build                  infraestructura + los 6 servicios
+#   docker compose up -d db keycloak mailpit      solo infraestructura (servicios con npm run start:dev en el host)
+#   docker compose up -d --build ms-inventory     un servicio (además de lo que ya esté arriba)
+#   docker compose --profile tools up -d pgadmin  herramientas opcionales
+#
+# Cada servicio también se puede levantar desde su carpeta (cd ms-audit && docker compose up -d --build);
+# todos comparten la red sgit-net, así que la infraestructura debe estar arriba.
+name: sgit
+
+include:
+  - api-gateway/docker-compose.yml
+  - ms-security/docker-compose.yml
+  - ms-organization/docker-compose.yml
+  - ms-catalog/docker-compose.yml
+  - ms-inventory/docker-compose.yml
+  - ms-audit/docker-compose.yml
+
+services:
+  db:
+    image: postgres:17
+    container_name: sgit_pgdb
+    ports:
+      - '54321:5432'
+    environment:
+      POSTGRES_USER: sgit
+      POSTGRES_PASSWORD: sgit
+      POSTGRES_DB: sgit
+      TZ: America/Guayaquil
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./db-init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U sgit -d sgit']
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Proveedor de identidad (OIDC). Realm "sgit" importado desde ./keycloak al iniciar.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: sgit_keycloak
+    command: ['start-dev', '--import-realm']
+    ports:
+      - '8180:8080'
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://db:5432/keycloak
+      KC_DB_USERNAME: sgit
+      KC_DB_PASSWORD: sgit
+      # Emisor fijo (iss) aunque el backend lo consulte por la red interna
+      KC_HOSTNAME: http://localhost:8180
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: 'true'
+      KC_HEALTH_ENABLED: 'true'
+      TZ: America/Guayaquil
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Buzón de correo de desarrollo (recuperación de contraseña de Keycloak). UI: http://localhost:${MAILPIT_UI_PORT:-8025}
+  mailpit:
+    image: axllent/mailpit:v1.20.4
+    container_name: sgit_mailpit
+    ports:
+      - '${MAILPIT_UI_PORT:-8025}:8025'
+      - '${MAILPIT_SMTP_PORT:-1025}:1025'
+    restart: unless-stopped
+
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: sgit_pgadmin
+    profiles: ['tools']
+    ports:
+      - '5050:80'
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@sgit.local
+      PGADMIN_DEFAULT_PASSWORD: admin
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+
+networks:
+  default:
+    name: sgit-net
+
+volumes:
+  pg-data:
+  pgadmin-data:

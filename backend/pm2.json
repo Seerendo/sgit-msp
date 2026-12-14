@@ -1,0 +1,10 @@
+{
+    "apps": [
+        { "name": "api-gateway", "cwd": "./api-gateway", "script": "dist/src/main.js", "env": { "NODE_ENV": "development" }, "env_production": { "NODE_ENV": "production" } },
+        { "name": "ms-security", "cwd": "./ms-security", "script": "dist/src/main.js", "env": { "NODE_ENV": "development" }, "env_production": { "NODE_ENV": "production" } },
+        { "name": "ms-organization", "cwd": "./ms-organization", "script": "dist/src/main.js", "env": { "NODE_ENV": "development" }, "env_production": { "NODE_ENV": "production" } },
+        { "name": "ms-catalog", "cwd": "./ms-catalog", "script": "dist/src/main.js", "env": { "NODE_ENV": "development" }, "env_production": { "NODE_ENV": "production" } },
+        { "name": "ms-inventory", "cwd": "./ms-inventory", "script": "dist/src/main.js", "env": { "NODE_ENV": "development" }, "env_production": { "NODE_ENV": "production" } },
+        { "name": "ms-audit", "cwd": "./ms-audit", "script": "dist/src/main.js", "env": { "NODE_ENV": "development" }, "env_production": { "NODE_ENV": "production" } }
+    ]
+}

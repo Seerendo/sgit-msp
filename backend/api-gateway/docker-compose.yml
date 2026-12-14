@@ -1,0 +1,29 @@
+# Se puede levantar solo (docker compose up -d --build) con la infraestructura ya arriba,
+# o junto con todo desde backend/docker-compose.yml.
+services:
+  api-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sgit-api-gateway
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      TZ: America/Guayaquil
+      # Dentro de la red de Docker Keycloak se alcanza por su nombre; el emisor (iss) sigue siendo localhost:8180
+      KEYCLOAK_URL: http://keycloak:8080
+      API_GATEWAY_IP: 0.0.0.0
+      MS_SECURITY_HOST: ms-security
+      MS_ORGANIZATION_HOST: ms-organization
+      MS_CATALOG_HOST: ms-catalog
+      MS_INVENTORY_HOST: ms-inventory
+      MS_AUDIT_HOST: ms-audit
+    ports:
+      - "${API_GATEWAY_PORT:-3000}:${API_GATEWAY_PORT:-3000}"
+    restart: unless-stopped
+
+# Red compartida con la infraestructura (backend/docker-compose.yml) y los demás servicios
+networks:
+  default:
+    name: sgit-net

@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+/* Paleta institucional (azul MSP) y tokens del sistema. */
+@theme {
+  --color-brand-50: #eef5fb;
+  --color-brand-100: #d6e7f5;
+  --color-brand-200: #aecfeb;
+  --color-brand-500: #1f6fb2;
+  --color-brand-600: #155a96;
+  --color-brand-700: #0f4675;
+  --color-brand-900: #0a2c4a;
+  --font-sans: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  @apply bg-slate-50 text-slate-800 antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-brand-500);
+  outline-offset: 2px;
+}
