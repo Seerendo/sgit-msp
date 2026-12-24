@@ -2,10 +2,13 @@ import Keycloak from 'keycloak-js';
 
 import { KEYCLOAK } from '@/shared/config/env';
 
+import { ensureWebCrypto } from './insecure-context-crypto';
+
 let instance: Keycloak | null = null;
 let ready: Promise<boolean> | null = null;
 
 function client() {
+  ensureWebCrypto();
   instance ??= new Keycloak(KEYCLOAK);
   return instance;
 }
@@ -35,7 +38,6 @@ export async function freshToken(): Promise<string | null> {
 }
 
 export const keycloakSessionId = () => client().sessionId ?? null;
-
 
 export const logout = () => client().logout({ redirectUri: `${origin()}/login` });
 

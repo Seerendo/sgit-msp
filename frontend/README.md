@@ -13,4 +13,7 @@ npm install; npm run dev
 | `npm run build` / `npm start` | Compilación y servidor de producción |
 | `npm run lint` | ESLint (incluye reglas de React 19) |
 
-Variable: `NEXT_PUBLIC_API_URL` (por defecto `http://localhost:3000/sgit/api`).
+Variables: ver `.env.example`. Con Docker: `docker compose up -d --build`; las `NEXT_PUBLIC_*` se fijan al compilar.
+
+El login funciona sin HTTPS: `modules/auth/lib/insecure-context-crypto.ts` completa las funciones de Web Crypto que el
+navegador solo ofrece en HTTPS o `localhost`.

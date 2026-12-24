@@ -9,6 +9,7 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@noble/hashes": "^2.5.1",
     "keycloak-js": "^26.2.5",
     "next": "16.5.1",
     "react": "19.3.1",

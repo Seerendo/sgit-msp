@@ -21,6 +21,7 @@ backend/
 │  ├─ lib/{config,modules/{proxy,audit},shared/{constants,errors,helpers,...}}
 │  └─ package.json · nest-cli.json · tsconfig*.json · Dockerfile · .env.example
 ├─ db-init/  keycloak/    inicialización de PostgreSQL y realm de Keycloak
+├─ keycloak-config.sh     ajusta el realm a las URL del .env en cada `up`
 └─ docker-compose.yml · pm2.json
 ```
 

@@ -1,0 +1,24 @@
+# Frontend (Next.js). Se levanta solo (cd frontend && docker compose up -d --build) o con todo desde la raíz.
+# Las variables se leen de frontend/.env (ver .env.example); desde la raíz manda el .env de la raíz.
+# NEXT_PUBLIC_* se fija al compilar: tras cambiarlas, repetir con --build.
+name: sgit
+
+services:
+  frontend:
+    build:
+      context: .
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:3000/sgit/api}
+        NEXT_PUBLIC_KEYCLOAK_URL: ${NEXT_PUBLIC_KEYCLOAK_URL:-http://localhost:8180}
+        NEXT_PUBLIC_KEYCLOAK_REALM: ${NEXT_PUBLIC_KEYCLOAK_REALM:-sgit}
+        NEXT_PUBLIC_KEYCLOAK_CLIENT_ID: ${NEXT_PUBLIC_KEYCLOAK_CLIENT_ID:-sgit-web}
+    container_name: sgit-frontend
+    environment:
+      TZ: ${TZ:-America/Guayaquil}
+    ports:
+      - "${FRONTEND_PORT:-4000}:4000"
+    restart: unless-stopped
+
+networks:
+  default:
+    name: sgit-net

@@ -1,29 +1,40 @@
-# Se puede levantar solo (docker compose up -d --build) con la infraestructura ya arriba,
-# o junto con todo desde backend/docker-compose.yml.
+# api-gateway. Se levanta solo (cd backend/api-gateway && docker compose up -d --build), con la infraestructura ya arriba,
+# o con todo desde la raíz del repositorio. Las variables se leen de su .env (ver .env.example); desde la raíz
+# manda el .env de la raíz. Los hosts y puertos internos son fijos: los resuelve la red de Docker sgit-net.
+name: sgit
+
 services:
   api-gateway:
     build:
       context: .
-      dockerfile: Dockerfile
     container_name: sgit-api-gateway
-    env_file:
-      - .env
     environment:
       NODE_ENV: production
-      TZ: America/Guayaquil
-      # Dentro de la red de Docker Keycloak se alcanza por su nombre; el emisor (iss) sigue siendo localhost:8180
-      KEYCLOAK_URL: http://keycloak:8080
+      TZ: ${TZ:-America/Guayaquil}
       API_GATEWAY_IP: 0.0.0.0
+      API_GATEWAY_PORT: 3000
+      PREFIX_API: ${PREFIX_API:-sgit/api}
+      APP_CORS: ${APP_CORS:-http://localhost:4000}
+      # KEYCLOAK_URL es la dirección interna (red de Docker); KEYCLOAK_ISSUER, la pública que va en los tokens
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_ISSUER: ${KEYCLOAK_ISSUER:-http://localhost:8180/realms/sgit}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-sgit}
+      KEYCLOAK_AUDIENCE: ${KEYCLOAK_AUDIENCE:-sgit-api}
+      IDENTITY_CACHE_SECONDS: ${IDENTITY_CACHE_SECONDS:-30}
       MS_SECURITY_HOST: ms-security
+      MS_SECURITY_PORT: 30000
       MS_ORGANIZATION_HOST: ms-organization
+      MS_ORGANIZATION_PORT: 30001
       MS_CATALOG_HOST: ms-catalog
+      MS_CATALOG_PORT: 30002
       MS_INVENTORY_HOST: ms-inventory
+      MS_INVENTORY_PORT: 30003
       MS_AUDIT_HOST: ms-audit
+      MS_AUDIT_PORT: 30004
     ports:
-      - "${API_GATEWAY_PORT:-3000}:${API_GATEWAY_PORT:-3000}"
+      - "${API_GATEWAY_PORT:-3000}:3000"
     restart: unless-stopped
 
-# Red compartida con la infraestructura (backend/docker-compose.yml) y los demás servicios
 networks:
   default:
     name: sgit-net

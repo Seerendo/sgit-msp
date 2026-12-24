@@ -1,25 +1,33 @@
-# Se puede levantar solo (docker compose up -d --build) con la infraestructura ya arriba,
-# o junto con todo desde backend/docker-compose.yml.
+# ms-organization. Se levanta solo (cd backend/ms-organization && docker compose up -d --build), con la infraestructura ya arriba,
+# o con todo desde la raíz del repositorio. Las variables se leen de su .env (ver .env.example); desde la raíz
+# manda el .env de la raíz. Los hosts y puertos internos son fijos: los resuelve la red de Docker sgit-net.
+name: sgit
+
 services:
   ms-organization:
     build:
       context: .
-      dockerfile: Dockerfile
     container_name: sgit-ms-organization
-    env_file:
-      - .env
     environment:
       NODE_ENV: production
-      TZ: America/Guayaquil
+      TZ: ${TZ:-America/Guayaquil}
       MS_ORGANIZATION_HOST: 0.0.0.0
+      MS_ORGANIZATION_PORT: 30001
       MS_AUDIT_HOST: ms-audit
+      MS_AUDIT_PORT: 30004
       DB_HOST: db
       DB_PORT: 5432
+      DB_USER: ${DB_USER:-sgit}
+      DB_PASS: ${DB_PASS:-sgit}
+      DB_NAME: ${DB_NAME:-sgit}
+      DB_SYNCHRONIZE: ${DB_SYNCHRONIZE:-true}
+      DB_LOGGING: ${DB_LOGGING:-false}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-false}
     ports:
-      - "${MS_ORGANIZATION_PORT:-30001}:${MS_ORGANIZATION_PORT:-30001}"
+      # Puerto TCP sin autenticación: solo accesible desde el propio servidor
+      - "127.0.0.1:${MS_ORGANIZATION_PORT:-30001}:30001"
     restart: unless-stopped
 
-# Red compartida con la infraestructura (backend/docker-compose.yml) y los demás servicios
 networks:
   default:
     name: sgit-net

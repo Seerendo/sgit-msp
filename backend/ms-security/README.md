@@ -35,7 +35,8 @@ npm run build
 npm run start:prod
 ```
 
-Con Docker: `docker compose up -d --build` (usa `Dockerfile` y `.env`; la imagen no incluye el `.env`).
+Con Docker: `docker compose up -d --build` (lee `.env`; la infraestructura debe estar arriba). Para desplegar
+todo el sistema, ver el `README.md` de la raíz.
 
 ## Calidad
 
