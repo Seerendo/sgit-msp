@@ -10,50 +10,276 @@ Implementación del documento funcional `SGIT-MSP_V1.0.pdf` (Ministerio de Salud
 | `docs/arquitectura.md` | Decisiones, estructura y mapa de pantallas ↔ módulos |
 | `docs/analisis-funcional.md` | Opción por opción: PDF y Excel frente a lo implementado, brechas y prioridades |
 
-## Despliegue en un servidor (Docker Compose)
+## Contenido
 
-Requisito: Docker con Compose 2.24 o posterior. Funciona con o sin HTTPS.
+1. [Qué se levanta](#1-qué-se-levanta)
+2. [Desplegar todo en un servidor](#2-desplegar-todo-en-un-servidor)
+3. [Primer ingreso](#3-primer-ingreso)
+4. [Levantar por partes](#4-levantar-por-partes)
+5. [Variables de entorno](#5-variables-de-entorno)
+6. [Operación diaria](#6-operación-diaria)
+7. [Respaldo y restauración](#7-respaldo-y-restauración)
+8. [Usar HTTPS](#8-usar-https)
+9. [Problemas frecuentes](#9-problemas-frecuentes)
+10. [Desarrollo local](#10-desarrollo-local)
+
+## 1. Qué se levanta
+
+| Servicio de Compose | Contenedor | Puerto por defecto | Acceso | Función |
+|---|---|---|---|---|
+| `frontend` | `sgit-frontend` | 4000 | Red | Interfaz web |
+| `api-gateway` | `sgit-api-gateway` | 3000 | Red | API HTTP: valida el token y reparte a los microservicios |
+| `keycloak` | `sgit_keycloak` | 8180 | Red | Inicio de sesión |
+| `ms-security` | `sgit-ms-security` | 30000 | Solo el servidor | Usuarios, perfiles y permisos |
+| `ms-organization` | `sgit-ms-organization` | 30001 | Solo el servidor | Unidades y contextos habilitados |
+| `ms-catalog` | `sgit-ms-catalog` | 30002 | Solo el servidor | Catálogos |
+| `ms-inventory` | `sgit-ms-inventory` | 30003 | Solo el servidor | Inventarios, revisión, traslados, reportes |
+| `ms-audit` | `sgit-ms-audit` | 30004 | Solo el servidor | Bitácora de auditoría |
+| `db` | `sgit_pgdb` | 54321 | Solo el servidor | PostgreSQL 17 (bases `sgit` y `keycloak`) |
+| `mailpit` | `sgit_mailpit` | 8025 | Solo el servidor | Buzón de pruebas: recibe los correos de Keycloak |
+| `keycloak-config` | `sgit_keycloak_config` | — | — | Tarea única: ajusta Keycloak y termina |
+
+"Solo el servidor" significa publicado en `127.0.0.1`. Los puertos TCP de los microservicios no piden autenticación:
+no hay que abrirlos a la red.
+
+## 2. Desplegar todo en un servidor
+
+**Requisitos:** Git, Docker con Compose 2.24 o posterior (`docker compose version`) y salida a Internet para descargar
+las imágenes y los paquetes de npm. Node no hace falta: todo se compila dentro de Docker. Funciona con o sin HTTPS.
+
+**Paso 1. Descargar el proyecto**
+
+```bash
+git clone https://github.com/Seerendo/sgit-msp.git
+cd sgit-msp
+```
+
+**Paso 2. Crear el archivo de configuración**
 
 ```bash
 cp .env.example .env
 ```
 
-En `.env`, poner la IP o dominio del servidor en `SERVER_HOST` y cambiar las contraseñas. Los puertos públicos son
-`FRONTEND_PORT`, `API_GATEWAY_PORT` y `KEYCLOAK_PORT`; las URL se arman solas. Después:
+**Paso 3. Editar `.env`.** Lo mínimo es:
+
+| Variable | Qué poner |
+|---|---|
+| `SERVER_HOST` | IP o dominio del servidor, sin `http://` ni puerto. Ejemplo: `192.168.1.50` |
+| `FRONTEND_PORT`, `API_GATEWAY_PORT`, `KEYCLOAK_PORT` | Solo si los puertos 4000, 3000 u 8180 están ocupados |
+| `DB_PASS` | Contraseña propia para PostgreSQL |
+| `KEYCLOAK_ADMIN_PASSWORD` | Contraseña propia para la consola de Keycloak |
+| `KEYCLOAK_ADMIN_CLIENT_SECRET` | Un valor aleatorio: `openssl rand -hex 32` |
+| `SEED_ADMIN_PASSWORD` | Contraseña temporal del primer administrador (10+ caracteres con mayúscula, minúscula, número y símbolo) |
+
+Los valores de `.env.example` son públicos: hay que cambiarlos **antes del primer arranque**, porque las contraseñas de
+PostgreSQL y de Keycloak se guardan al crear la base y después no se cambian desde `.env`.
+
+**Paso 4. Abrir en el firewall** los puertos del frontend, la API y Keycloak. El navegador se conecta a los tres.
+Ejemplo con `ufw`:
+
+```bash
+sudo ufw allow 4000/tcp
+sudo ufw allow 3000/tcp
+sudo ufw allow 8180/tcp
+```
+
+**Paso 5. Compilar y levantar**
 
 ```bash
 docker compose up -d --build
 ```
 
-Los tres puertos públicos deben estar abiertos en el firewall. La base de datos, Mailpit y los microservicios se publican
-solo en `127.0.0.1` del servidor: los puertos TCP de los microservicios no piden autenticación y no deben abrirse a la red.
+**Paso 6. Comprobar**
 
-| Compose | Qué levanta | Variables |
+```bash
+docker compose ps -a
+```
+
+Todos deben estar `Up`, salvo `sgit_keycloak_config`, que termina en `Exited (0)`. Keycloak puede tardar un par de minutos
+la primera vez; mientras tanto, `ms-security` registra avisos de "Keycloak no disponible" y reintenta solo.
+
+| Qué | Dirección |
+|---|---|
+| Sistema | `http://SERVER_HOST:4000` |
+| Documentación de la API (Swagger) | `http://SERVER_HOST:3000/docs` |
+| Consola de Keycloak | `http://SERVER_HOST:8180/admin`, con `KEYCLOAK_ADMIN_USER` y `KEYCLOAK_ADMIN_PASSWORD` |
+
+## 3. Primer ingreso
+
+1. Abrir `http://SERVER_HOST:4000` y pulsar **Ingresar**.
+2. Entrar con `SEED_ADMIN_USERNAME` y `SEED_ADMIN_PASSWORD`.
+3. Keycloak pide una contraseña nueva: mínimo 10 caracteres con mayúscula, minúscula, número y símbolo.
+4. En **Administración → Usuarios** se crean los demás usuarios, su perfil y sus unidades. Cada uno nace con una contraseña
+   temporal que debe cambiar al entrar.
+
+Los correos de "¿Has olvidado tu contraseña?" llegan a Mailpit, no a buzones reales. Para verlos desde otro equipo, abrir
+un túnel y entrar a `http://localhost:8025`:
+
+```bash
+ssh -L 8025:127.0.0.1:8025 usuario@servidor
+```
+
+Para enviar correos reales hay que configurar el SMTP institucional en el realm `sgit` de Keycloak
+(Realm settings → Email).
+
+## 4. Levantar por partes
+
+| Compose | Qué levanta | Archivo de variables |
 |---|---|---|
 | `docker-compose.yml` | Todo | `.env` |
-| `backend/docker-compose.yml` | Infraestructura + 6 servicios, sin frontend | `backend/.env` |
+| `backend/docker-compose.yml` | Infraestructura y 6 servicios, sin frontend | `backend/.env` |
 | `backend/<servicio>/docker-compose.yml` | Solo ese servicio | `backend/<servicio>/.env` |
 | `frontend/docker-compose.yml` | Solo el frontend | `frontend/.env` |
 
-Cada carpeta tiene su `.env.example` con todas las variables comentadas. Con el compose general solo cuenta el `.env` de la
-raíz, y desde ahí también se actualiza un servicio suelto:
+### Opción A: desde la raíz (recomendada)
+
+Un solo `.env` para todo; se indica el servicio que se quiere levantar o actualizar:
 
 ```bash
 docker compose up -d --build ms-inventory
 ```
 
-A tener en cuenta:
-- **Cambiar IP, dominio o puertos:** editar `.env` y repetir `docker compose up -d --build`. Las `NEXT_PUBLIC_*` del
-  frontend quedan fijadas al compilar, por eso hace falta `--build`.
-- **`keycloak-config`** es una tarea única: en cada `up` ajusta en Keycloak la dirección del frontend y termina
-  (`Exited (0)` es lo normal). Si el login responde "Invalid parameter: redirect_uri", ver `docker compose logs keycloak-config`.
-- **Contraseñas de PostgreSQL y de la consola de Keycloak:** se aplican solo al crear los volúmenes por primera vez.
-- **Levantar servicios por separado:** todos usan el mismo proyecto de Compose (`sgit`), así que el aviso
-  "Found orphan containers" es normal. **No usar `--remove-orphans`**: borraría los demás contenedores.
-- **Sin HTTPS**, contraseñas y tokens viajan sin cifrar: usarlo solo en una red interna de confianza. Con un proxy HTTPS
-  basta con cambiar las URL de `.env` (`FRONTEND_URL`, `KEYCLOAK_PUBLIC_URL`, `NEXT_PUBLIC_API_URL`).
+### Opción B: cada carpeta por separado
 
-## Puesta en marcha (desarrollo)
+Todas las partes van en el mismo servidor y comparten la red `sgit-net`. En cada carpeta se copia `.env.example` como
+`.env` y se edita. Orden recomendado:
+
+**1. Infraestructura** (PostgreSQL, Keycloak y Mailpit)
+
+```bash
+cd backend
+cp .env.example .env
+docker compose up -d db keycloak keycloak-config mailpit
+```
+
+**2. Microservicios**, empezando por `ms-audit`. Repetir en `ms-organization`, `ms-catalog`, `ms-inventory` y `ms-security`:
+
+```bash
+cd backend/ms-audit
+cp .env.example .env
+docker compose up -d --build
+```
+
+**3. API Gateway**
+
+```bash
+cd backend/api-gateway
+cp .env.example .env
+docker compose up -d --build
+```
+
+**4. Frontend**
+
+```bash
+cd frontend
+cp .env.example .env
+docker compose up -d --build
+```
+
+Estos valores deben coincidir entre carpetas:
+
+| Valor | Dónde se repite |
+|---|---|
+| `DB_USER`, `DB_PASS`, `DB_NAME` | `backend/.env` y los 5 microservicios |
+| `KEYCLOAK_ADMIN_CLIENT_SECRET` | `backend/.env` y `ms-security/.env` |
+| URL pública de Keycloak | `KEYCLOAK_PUBLIC_URL` en `backend/.env`; `KEYCLOAK_ISSUER` en `api-gateway/.env` (más `/realms/sgit`); `NEXT_PUBLIC_KEYCLOAK_URL` en `frontend/.env` |
+| URL pública del frontend | `FRONTEND_URL` en `backend/.env` y `APP_CORS` en `api-gateway/.env` |
+| URL pública de la API | `NEXT_PUBLIC_API_URL` en `frontend/.env`, con el mismo puerto y prefijo que `api-gateway/.env` |
+
+El aviso "Found orphan containers" es normal al trabajar por carpetas. **No usar `--remove-orphans`**: borraría los
+contenedores de las demás partes.
+
+## 5. Variables de entorno
+
+Cada `.env.example` explica todas sus variables. Resumen de cuándo surte efecto un cambio:
+
+| Variables | Cómo aplicar el cambio |
+|---|---|
+| `SERVER_HOST`, puertos públicos, URL, `NEXT_PUBLIC_*` | `docker compose up -d --build` (el frontend las fija al compilar) |
+| `APP_CORS`, `IDENTITY_CACHE_SECONDS`, `DB_LOGGING`, `SEED_DEMO_DATA`, puertos internos | `docker compose up -d` |
+| `KEYCLOAK_ADMIN_CLIENT_SECRET` | `docker compose up -d` (se actualiza también en Keycloak) |
+| `DB_USER`, `DB_PASS`, `DB_NAME`, `KEYCLOAK_ADMIN_USER`, `KEYCLOAK_ADMIN_PASSWORD` | Solo al crear los datos por primera vez. Después hay que cambiarlas también dentro de PostgreSQL o Keycloak |
+| `SEED_ADMIN_*` | Solo al crear el primer administrador |
+
+`DB_SYNCHRONIZE=true` crea y actualiza las tablas al arrancar. Es necesario porque el proyecto aún no tiene migraciones:
+conviene respaldar antes de actualizar.
+
+## 6. Operación diaria
+
+| Tarea | Comando (desde la raíz) |
+|---|---|
+| Ver el estado | `docker compose ps -a` |
+| Ver los logs de un servicio | `docker compose logs -f --tail 100 api-gateway` |
+| Reiniciar un servicio | `docker compose restart ms-inventory` |
+| Detener todo, conservando los datos | `docker compose stop` |
+| Volver a iniciar | `docker compose start` |
+| Quitar los contenedores, conservando los datos | `docker compose down` |
+
+> **`docker compose down -v` borra la base de datos y las cuentas de Keycloak.** No usarlo en un servidor con datos.
+
+**Actualizar a una versión nueva** (respaldar antes):
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+Al reiniciar el servidor, los contenedores vuelven a arrancar solos si Docker está habilitado como servicio.
+
+## 7. Respaldo y restauración
+
+Todo está en PostgreSQL, en dos bases: `sgit` (inventarios, usuarios, auditoría) y `keycloak` (cuentas y contraseñas). Hay
+que respaldar las dos juntas. Los comandos usan el usuario por defecto `sgit`; ajustarlo si se cambió `DB_USER`.
+
+```bash
+docker exec sgit_pgdb pg_dump -U sgit -Fc sgit > sgit.dump
+docker exec sgit_pgdb pg_dump -U sgit -Fc keycloak > keycloak.dump
+```
+
+Restaurar **reemplaza los datos actuales**. Primero se detiene todo menos la base:
+
+```bash
+docker compose stop
+docker compose start db
+docker exec -i sgit_pgdb pg_restore -U sgit -d sgit --clean --if-exists < sgit.dump
+docker exec -i sgit_pgdb pg_restore -U sgit -d keycloak --clean --if-exists < keycloak.dump
+docker compose up -d
+```
+
+Guardar también una copia del `.env` en un lugar seguro: no está en el repositorio.
+
+## 8. Usar HTTPS
+
+**Sin HTTPS**, contraseñas y tokens viajan sin cifrar: usarlo solo en una red interna de confianza.
+
+Para HTTPS se necesita un proxy inverso (Nginx, Traefik, Caddy) con certificado delante de los tres puertos públicos. Esta
+configuración aún no se ha probado con el proyecto. En `.env` se reemplazan las URL:
+
+```bash
+FRONTEND_URL=https://sgit.ejemplo.gob.ec
+KEYCLOAK_PUBLIC_URL=https://auth.ejemplo.gob.ec
+NEXT_PUBLIC_API_URL=https://api.ejemplo.gob.ec/sgit/api
+```
+
+Además, el proxy debe enviar las cabeceras `X-Forwarded-*` y hay que añadir `KC_PROXY_HEADERS: xforwarded` a las variables
+del servicio `keycloak` en `backend/docker-compose.yml`. Después, `docker compose up -d --build`.
+
+## 9. Problemas frecuentes
+
+| Síntoma | Causa y solución |
+|---|---|
+| "Web Crypto API is not available" al entrar por IP | Versión anterior del frontend: `git pull` y `docker compose up -d --build frontend`. Si sigue, recargar el navegador sin caché |
+| "Invalid parameter: redirect_uri" | La dirección abierta no coincide con `FRONTEND_URL`. Revisar `SERVER_HOST` y `FRONTEND_PORT`, y luego `docker compose logs keycloak-config` |
+| El login lleva a `localhost` | Falta cambiar `SERVER_HOST`, o se cambió sin `--build` |
+| Entra a Keycloak, pero la API responde 401 | `KEYCLOAK_ISSUER` no coincide con la URL pública de Keycloak |
+| Error de CORS o "Failed to fetch" | `APP_CORS` no coincide con la URL del frontend, o el puerto de la API está cerrado en el firewall |
+| "Su cuenta no está habilitada" | La cuenta existe en Keycloak, pero no en SGIT o está inactiva. Crearla o activarla en Administración → Usuarios |
+| `password authentication failed` en los logs | `DB_PASS` no es la contraseña con la que se creó la base |
+| `keycloak-config` termina con error de acceso | `KEYCLOAK_ADMIN_PASSWORD` no es la contraseña con la que se creó Keycloak |
+| `port is already allocated` | Cambiar ese puerto en `.env` y repetir `docker compose up -d --build` |
+| Un servicio se reinicia sin parar | `docker compose logs --tail 100 <servicio>` |
+
+## 10. Desarrollo local
 
 Requisitos: Node 22+, Docker. Solo la infraestructura en Docker y los servicios en el host con recarga en caliente:
 
