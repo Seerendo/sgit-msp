@@ -9,4 +9,5 @@ coverage
 .env
 .env.*
 Dockerfile
+proxy
 docker-compose*.yml

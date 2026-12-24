@@ -1,0 +1,28 @@
+# Infraestructura para desarrollo: base de datos, Keycloak y correo de pruebas. Los servicios y el frontend se ejecutan
+# con npm en el host, sin proxy, y Keycloak se abre directamente en http://localhost:8180.
+#
+#   docker compose -f docker-compose.dev.yml up -d
+#
+# Usa los mismos contenedores y datos que docker-compose.yml: no levantar los dos a la vez.
+name: sgit
+
+services:
+  db:
+    extends: { file: docker-compose.yml, service: db }
+  keycloak:
+    extends: { file: docker-compose.yml, service: keycloak }
+    environment:
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8180}
+  keycloak-config:
+    extends: { file: docker-compose.yml, service: keycloak-config }
+    environment:
+      FRONTEND_URL: http://localhost:4000
+  mailpit:
+    extends: { file: docker-compose.yml, service: mailpit }
+
+networks:
+  default:
+    name: sgit-net
+
+volumes:
+  pg-data:

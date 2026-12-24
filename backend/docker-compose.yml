@@ -1,12 +1,13 @@
 # Backend completo: infraestructura + los 6 servicios. Para incluir también el frontend, usar el de la raíz.
 #
 #   docker compose up -d --build                                  todo el backend
-#   docker compose up -d db keycloak keycloak-config mailpit      solo infraestructura (servicios con npm en el host)
+#   docker compose up -d db keycloak keycloak-config mailpit      solo infraestructura
+#   docker compose -f docker-compose.dev.yml up -d                infraestructura para desarrollar con npm en el host
 #   docker compose up -d --build ms-inventory                     un servicio
 #   docker compose --profile tools up -d pgadmin                  herramienta opcional
 #
 # Variables: backend/.env (ver .env.example); desde la raíz manda el .env de la raíz.
-# Base de datos, Mailpit y pgAdmin solo se publican en 127.0.0.1 del servidor.
+# Nada se publica fuera de 127.0.0.1: el navegador entra por el proxy de frontend/docker-compose.yml.
 name: sgit
 
 include:
@@ -43,7 +44,7 @@ services:
     container_name: sgit_keycloak
     command: ['start-dev', '--import-realm']
     ports:
-      - '${KEYCLOAK_PORT:-8180}:8080'
+      - '127.0.0.1:${KEYCLOAK_PORT:-8180}:8080'
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USER:-admin}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
@@ -52,7 +53,8 @@ services:
       KC_DB_USERNAME: ${DB_USER:-sgit}
       KC_DB_PASSWORD: ${DB_PASS:-sgit}
       # Dirección pública (la que abre el navegador): es el emisor (iss) de los tokens aunque el backend use la red interna
-      KC_HOSTNAME: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}
+      KC_HOSTNAME: ${PUBLIC_URL:-http://${SERVER_HOST:-localhost}:${FRONTEND_PORT:-4000}}/auth
+      KC_PROXY_HEADERS: xforwarded
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: 'true'
       KC_HEALTH_ENABLED: 'true'
       TZ: ${TZ:-America/Guayaquil}
@@ -63,7 +65,7 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  # Tarea única: aplica al realm la dirección del frontend y permite HTTP si KEYCLOAK_PUBLIC_URL no es https.
+  # Tarea única: aplica al realm la dirección del frontend y permite HTTP si la dirección pública no es https.
   # El realm solo se importa la primera vez; esto mantiene el cliente sgit-web al día en cada "up".
   keycloak-config:
     image: quay.io/keycloak/keycloak:26.0
@@ -72,8 +74,7 @@ services:
     environment:
       KEYCLOAK_ADMIN_USER: ${KEYCLOAK_ADMIN_USER:-admin}
       KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
-      KEYCLOAK_PUBLIC_URL: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:4000}
+      FRONTEND_URL: ${PUBLIC_URL:-http://${SERVER_HOST:-localhost}:${FRONTEND_PORT:-4000}}
       # Vacío: no toca el secreto del cliente sgit-backend
       KEYCLOAK_ADMIN_CLIENT_SECRET: ${KEYCLOAK_ADMIN_CLIENT_SECRET:-}
     volumes:

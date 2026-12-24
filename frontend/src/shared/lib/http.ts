@@ -23,7 +23,7 @@ interface RequestOptions {
 }
 
 function buildUrl(path: string, query?: Query) {
-  const url = new URL(API_URL + path);
+  const url = new URL(API_URL + path, window.location.origin);
   for (const [k, v] of Object.entries(query ?? {})) {
     if (v === undefined || v === null || v === '') continue;
     url.searchParams.set(k, Array.isArray(v) ? v.join(',') : String(v));

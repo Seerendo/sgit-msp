@@ -23,7 +23,7 @@ fi
 client_id() { kc get clients -r sgit -q clientId="$1" --fields id --format csv --noquotes; }
 
 # Keycloak exige HTTPS para IP públicas ("external"); sin HTTPS hay que permitir HTTP en el realm.
-case "$KEYCLOAK_PUBLIC_URL" in
+case "$FRONTEND_URL" in
   https://*) ssl=EXTERNAL ;;
   *) ssl=NONE ;;
 esac

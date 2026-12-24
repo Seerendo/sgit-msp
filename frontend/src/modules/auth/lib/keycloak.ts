@@ -9,7 +9,7 @@ let ready: Promise<boolean> | null = null;
 
 function client() {
   ensureWebCrypto();
-  instance ??= new Keycloak(KEYCLOAK);
+  instance ??= new Keycloak({ ...KEYCLOAK, url: new URL(KEYCLOAK.url, origin()).href.replace(/\/$/, '') });
   return instance;
 }
 

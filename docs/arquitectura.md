@@ -22,7 +22,7 @@ backend/
 │  └─ package.json · nest-cli.json · tsconfig*.json · Dockerfile · .env.example
 ├─ db-init/  keycloak/    inicialización de PostgreSQL y realm de Keycloak
 ├─ keycloak-config.sh     ajusta el realm a las URL del .env en cada `up`
-└─ docker-compose.yml · pm2.json
+└─ docker-compose.yml · docker-compose.dev.yml (solo infraestructura, para desarrollo) · pm2.json
 ```
 
 `lib/` de cada servicio contiene solo la parte de lo que antes era `libs/core` que ese servicio usa (proxy TCP y sus
@@ -78,6 +78,13 @@ Reglas:
 - La sesión la maneja `keycloak-js` en memoria (`modules/auth/lib/keycloak.ts`), con renovación del token antes de cada
   petición; `shared/lib/access-token.ts` desacopla al cliente HTTP de Keycloak. Las páginas autenticadas exportan
   `instant = false` porque dependen de la sesión resuelta en el navegador.
+
+## Entrada única (Docker)
+
+`frontend/proxy` (Nginx) es el único puerto abierto a la red y reparte por ruta: `/sgit/api` y `/docs` al gateway, `/auth` a
+Keycloak y el resto al frontend. Todo queda en el mismo origen, así que la imagen del frontend no contiene direcciones. La
+dirección pública (`PUBLIC_URL`, o `SERVER_HOST` + `FRONTEND_PORT`) solo la usan Keycloak (`KC_HOSTNAME`), el emisor que
+exige el gateway y los *redirect URIs*. En desarrollo no hay proxy y cada pieza usa su puerto.
 
 ## Mapa de pantallas
 
