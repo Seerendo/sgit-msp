@@ -1,7 +1,6 @@
 import { Injectable } from '@nestjs/common';
 
-import { InventoryPattern } from 'lib/modules/proxy';
-import { AuthUser } from 'lib/shared';
+import type { RequestContext } from 'lib/context/request-context';
 
 import { MsClientService } from '../../common/services/ms-client.service';
 import { PendingQueryDto, ReturnInventoryDto } from '../dto/reviews.dto';
@@ -10,13 +9,15 @@ import { PendingQueryDto, ReturnInventoryDto } from '../dto/reviews.dto';
 export class ReviewsService {
     constructor(private readonly ms: MsClientService) {}
 
-    pending(query: PendingQueryDto, user: AuthUser) {
-        return this.ms.send(this.ms.inventory, InventoryPattern.REV_PENDING_LIST, query, user);
+    pending(query: PendingQueryDto, requestContext: RequestContext) {
+        // El listado no filtra por texto: search (de PaginationDto) no se envía al microservicio
+        const { search: _search, ...filters } = query;
+        return this.ms.send('INVENTORY', 'LIST_PENDING_REVIEWS', filters, requestContext);
     }
-    approve(versionId: string, user: AuthUser) {
-        return this.ms.send(this.ms.inventory, InventoryPattern.REV_APPROVE, { versionId }, user);
+    approve(versionId: string, requestContext: RequestContext) {
+        return this.ms.send('INVENTORY', 'CREATE_APPROVAL', { versionId }, requestContext);
     }
-    return(versionId: string, dto: ReturnInventoryDto, user: AuthUser) {
-        return this.ms.send(this.ms.inventory, InventoryPattern.REV_RETURN, { versionId, observations: dto.observations }, user);
+    return(versionId: string, dto: ReturnInventoryDto, requestContext: RequestContext) {
+        return this.ms.send('INVENTORY', 'CREATE_REVIEW_RETURN', { versionId, observations: dto.observations }, requestContext);
     }
 }

@@ -4,13 +4,6 @@
         "rootDir": ".",
         "declaration": false
     },
-    "include": [
-        "src/**/*"
-    ],
-    "exclude": [
-        "node_modules",
-        "dist",
-        "test",
-        "**/*spec.ts"
-    ]
+    "include": ["src/**/*", "lib/**/*"],
+    "exclude": ["node_modules", "dist", "test", "**/*spec.ts"]
 }

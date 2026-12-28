@@ -1,54 +1,73 @@
 import { Controller } from '@nestjs/common';
-import { MessagePattern, Payload } from '@nestjs/microservices';
-
-import { CatalogPattern } from 'lib/modules/proxy';
-import { BasePayload } from 'lib/shared';
-
-import { ICatalogRequestData, IItemData, IItemSearch, IResolveRequestData } from '../../domain/interfaces/catalog.interface';
-import { CatalogRequestStatus } from '../../infrastructure/dbal/entities';
+import { MessagePattern, Payload, Transport } from '@nestjs/microservices';
+import type { AuthUser } from 'lib/dto/auth-user.interface';
+import { rpcValidationPipe } from 'lib/validation/rpc-validation.pipe';
+import { CatalogItemsByIdsDto, CreateCatalogItemDto, ListCatalogItemsDto, UpdateCatalogItemDto } from '../dtos/catalog-item.dto';
+import { CreateCatalogRequestDto, ListCatalogRequestsDto, ResolveCatalogRequestDto } from '../dtos/catalog-request.dto';
+import type { CatalogItemView, CatalogRequestResolutionView, CatalogRequestView, CatalogView } from '../interfaces/catalog-view.interface';
+import { CatalogRequestService } from '../services/catalog-request.service';
 import { CatalogService } from '../services/catalog.service';
 
 @Controller()
 export class CatalogController {
-    constructor(private readonly catalogService: CatalogService) {}
+    constructor(
+        private readonly catalogService: CatalogService,
+        private readonly catalogRequestService: CatalogRequestService,
+    ) {}
 
-    @MessagePattern(CatalogPattern.CAT_CATALOGS_LIST)
-    catalogs() {
+    @MessagePattern('LIST_CATALOGS', Transport.TCP)
+    async listCatalogs(): Promise<CatalogView[]> {
         return this.catalogService.listCatalogs();
     }
 
-    @MessagePattern(CatalogPattern.CAT_ITEMS_LIST)
-    items(@Payload() payload: BasePayload<IItemSearch>) {
-        return this.catalogService.listItems(payload.data);
+    @MessagePattern('LIST_CATALOG_ITEMS', Transport.TCP)
+    async listItems(@Payload('body', rpcValidationPipe) body: ListCatalogItemsDto): Promise<CatalogItemView[]> {
+        return this.catalogService.listItems(body);
     }
 
-    @MessagePattern(CatalogPattern.CAT_ITEMS_VALIDATE)
-    validate(@Payload() payload: BasePayload<{ ids: string[] }>) {
-        return this.catalogService.validate(payload.data.ids);
+    @MessagePattern('LIST_CATALOG_ITEMS_BY_IDS', Transport.TCP)
+    async listItemsByIds(@Payload('body', rpcValidationPipe) body: CatalogItemsByIdsDto): Promise<CatalogItemView[]> {
+        return this.catalogService.listItemsByIds(body.ids);
     }
 
-    @MessagePattern(CatalogPattern.CAT_ITEM_CREATE)
-    create(@Payload() payload: BasePayload<IItemData>) {
-        return this.catalogService.createItem(payload.data, payload.user);
+    @MessagePattern('CREATE_CATALOG_ITEM', Transport.TCP)
+    async createItem(
+        @Payload('body', rpcValidationPipe) body: CreateCatalogItemDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<CatalogItemView> {
+        return this.catalogService.createItem(body, { requestId, user });
     }
 
-    @MessagePattern(CatalogPattern.CAT_ITEM_UPDATE)
-    update(@Payload() payload: BasePayload<{ id: string; changes: Partial<IItemData> }>) {
-        return this.catalogService.updateItem(payload.data.id, payload.data.changes, payload.user);
+    @MessagePattern('UPDATE_CATALOG_ITEM', Transport.TCP)
+    async updateItem(
+        @Payload('body', rpcValidationPipe) body: UpdateCatalogItemDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<CatalogItemView> {
+        return this.catalogService.updateItem(body, { requestId, user });
     }
 
-    @MessagePattern(CatalogPattern.CAT_REQUEST_CREATE)
-    createRequest(@Payload() payload: BasePayload<ICatalogRequestData>) {
-        return this.catalogService.createRequest(payload.data, payload.user);
+    @MessagePattern('CREATE_CATALOG_REQUEST', Transport.TCP)
+    async createRequest(
+        @Payload('body', rpcValidationPipe) body: CreateCatalogRequestDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<CatalogRequestView> {
+        return this.catalogRequestService.createRequest(body, { requestId, user });
     }
 
-    @MessagePattern(CatalogPattern.CAT_REQUESTS_LIST)
-    listRequests(@Payload() payload: BasePayload<{ status?: CatalogRequestStatus }>) {
-        return this.catalogService.listRequests(payload.data?.status);
+    @MessagePattern('LIST_CATALOG_REQUESTS', Transport.TCP)
+    async listRequests(@Payload('body', rpcValidationPipe) body: ListCatalogRequestsDto): Promise<CatalogRequestView[]> {
+        return this.catalogRequestService.listRequests(body.status);
     }
 
-    @MessagePattern(CatalogPattern.CAT_REQUEST_RESOLVE)
-    resolveRequest(@Payload() payload: BasePayload<IResolveRequestData>) {
-        return this.catalogService.resolveRequest(payload.data, payload.user);
+    @MessagePattern('UPDATE_CATALOG_REQUEST', Transport.TCP)
+    async resolveRequest(
+        @Payload('body', rpcValidationPipe) body: ResolveCatalogRequestDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<CatalogRequestResolutionView> {
+        return this.catalogRequestService.resolveRequest(body, { requestId, user });
     }
 }

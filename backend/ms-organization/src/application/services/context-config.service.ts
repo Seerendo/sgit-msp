@@ -1,60 +1,63 @@
-import { Injectable } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Inject, Injectable } from '@nestjs/common';
+import type { InventoryContext } from '../../domain/constants/inventory-contexts';
+import { AUDIT_LOG } from '../../domain/interfaces/audit-log.interface';
+import type { AuditLog } from '../../domain/interfaces/audit-log.interface';
+import { CONTEXT_CONFIG_REPOSITORY } from '../../domain/interfaces/context-config.repository.interface';
+import type { ContextConfigRepository } from '../../domain/interfaces/context-config.repository.interface';
+import { ORG_UNIT_REPOSITORY } from '../../domain/interfaces/org-unit.repository.interface';
+import type { OrgUnitRepository } from '../../domain/interfaces/org-unit.repository.interface';
+import { contextMatrix, enabledContexts } from '../../domain/services/context-matrix';
+import type { ContextMatrixRow } from '../../domain/services/context-matrix';
+import { ErrorMessage } from 'lib/errors/error-message.enum';
+import { rpcError, toRpcException } from 'lib/errors/rpc-error.helper';
+import type { UpdateContextConfigDto } from '../dtos/context-config.dto';
+import type { RequestContext } from '../interfaces/request-context.interface';
 
-import { AuditEmitterService } from 'lib/modules/audit';
-import { AuthUser, InventoryContext, UnitType } from 'lib/shared';
-import { RpcNotFoundException } from 'lib/shared/errors';
+const LOCATION = 'ContextConfigService';
 
-import { IContextConfigData } from '../../domain/interfaces/organization.interface';
-import { ContextConfigORM, OrgUnitORM } from '../../infrastructure/dbal/entities';
-import { OrganizationErrors } from '../../infrastructure/errors/error-message.enum';
-
+/** ADM-05: contextos de inventario habilitados por tipo de unidad. Deshabilitar no afecta el avance ni borra historia. */
 @Injectable()
 export class ContextConfigService {
     constructor(
-        @InjectRepository(ContextConfigORM) private readonly configs: Repository<ContextConfigORM>,
-        @InjectRepository(OrgUnitORM) private readonly units: Repository<OrgUnitORM>,
-        private readonly audit: AuditEmitterService,
+        @Inject(CONTEXT_CONFIG_REPOSITORY) private readonly configRepository: ContextConfigRepository,
+        @Inject(ORG_UNIT_REPOSITORY) private readonly unitRepository: OrgUnitRepository,
+        @Inject(AUDIT_LOG) private readonly auditLog: AuditLog,
     ) {}
 
-    /** Matriz completa tipo de unidad × contexto (por defecto habilitado). */
-    async list() {
-        const rows = await this.configs.find();
-        return Object.values(UnitType).map((unitType) => ({
-            unitType,
-            contexts: Object.values(InventoryContext).map((context) => ({
-                context,
-                enabled: rows.find((r) => r.unitType === unitType && r.context === context)?.enabled ?? true,
-            })),
-        }));
+    async list(): Promise<ContextMatrixRow[]> {
+        try {
+            return contextMatrix(await this.configRepository.findAll());
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'list');
+        }
     }
 
-    /** ADM-05: los contextos deshabilitados no afectan avance ni eliminan historia. */
-    async set(data: IContextConfigData, actor: AuthUser) {
-        const existing = await this.configs.findOneBy({ unitType: data.unitType, context: data.context });
-        const before = existing?.enabled ?? true;
-        await this.configs.upsert({ unitType: data.unitType, context: data.context, enabled: data.enabled, updatedBy: actor?.sub }, [
-            'unitType',
-            'context',
-        ]);
-        this.audit.record({
-            source: 'ms-organization',
-            action: 'CONTEXT_CONFIG_UPDATED',
-            entity: 'context_config',
-            entityId: `${data.unitType}:${data.context}`,
-            actorId: actor?.sub,
-            actorUsername: actor?.username,
-            before: { enabled: before },
-            after: { enabled: data.enabled },
-        });
-        return this.list();
+    async update(data: UpdateContextConfigDto, context: RequestContext): Promise<ContextMatrixRow[]> {
+        try {
+            const before = (await this.configRepository.find(data.unitType, data.context))?.enabled ?? true;
+            await this.configRepository.upsert({ unitType: data.unitType, context: data.context, enabled: data.enabled }, context.user?.sub ?? null);
+            void this.auditLog.record(context.requestId, {
+                action: 'CONTEXT_CONFIG_UPDATED',
+                entity: 'context_config',
+                entityId: `${data.unitType}:${data.context}`,
+                actorId: context.user?.sub,
+                actorUsername: context.user?.username,
+                before: { enabled: before },
+                after: { enabled: data.enabled },
+            });
+            return contextMatrix(await this.configRepository.findAll());
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'update');
+        }
     }
 
     async contextsForUnit(unitId: string): Promise<InventoryContext[]> {
-        const unit = await this.units.findOneBy({ id: unitId });
-        if (!unit) throw new RpcNotFoundException(OrganizationErrors.UNIT_NOT_FOUND);
-        const disabled = await this.configs.find({ where: { unitType: unit.type, enabled: false } });
-        return Object.values(InventoryContext).filter((c) => !disabled.some((d) => d.context === c));
+        try {
+            const unit = await this.unitRepository.findById(unitId);
+            if (!unit) throw rpcError(ErrorMessage.UNIT_NOT_FOUND, LOCATION, 'contextsForUnit');
+            return enabledContexts(await this.configRepository.findDisabled(unit.type));
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'contextsForUnit');
+        }
     }
 }

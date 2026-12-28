@@ -1,34 +1,23 @@
 import { Injectable } from '@nestjs/common';
-import { ClientProxy } from '@nestjs/microservices';
 import { firstValueFrom, timeout } from 'rxjs';
+import type { RequestContext } from 'lib/context/request-context';
+import { ClientProxyService } from 'lib/proxy/client.proxy.service';
+import type { MicroserviceName } from 'lib/proxy/client.proxy.service';
+import { handleProxySendError } from 'lib/proxy/handle.proxy';
 
-import { ClientProxyService } from 'lib/modules/proxy';
-import { AuthUser, handleProxySendError } from 'lib/shared';
-
-const DEFAULT_TIMEOUT_MS = 30000;
-
-/** Envía mensajes a los microservicios con el sobre estándar { data, user } y traduce errores RPC. */
+/** Envía mensajes a los microservicios con el sobre { requestId, body, user } y traduce sus errores a HTTP. */
 @Injectable()
 export class MsClientService {
-    constructor(private readonly proxies: ClientProxyService) {}
+    constructor(private readonly clientProxy: ClientProxyService) {}
 
-    get security() {
-        return this.proxies.clientProxySecurity();
-    }
-    get organization() {
-        return this.proxies.clientProxyOrganization();
-    }
-    get catalog() {
-        return this.proxies.clientProxyCatalog();
-    }
-    get inventory() {
-        return this.proxies.clientProxyInventory();
-    }
-    get audit() {
-        return this.proxies.clientProxyAudit();
-    }
-
-    send<T = any>(client: ClientProxy, pattern: string, data?: any, user?: AuthUser, ms = DEFAULT_TIMEOUT_MS): Promise<T> {
-        return firstValueFrom(client.send<T>(pattern, { data, user }).pipe(timeout(ms))).catch(handleProxySendError);
+    // timeoutMs: para operaciones costosas (importación, reportes); por defecto MS_<name>_TIMEOUT_MS
+    async send<T = unknown>(service: MicroserviceName, pattern: string, body: object, context: RequestContext, timeoutMs?: number): Promise<T> {
+        const message = { requestId: context.requestId, body, user: context.user };
+        return firstValueFrom(
+            this.clientProxy
+                .forService(service)
+                .send<T>(pattern, message)
+                .pipe(timeout(timeoutMs ?? this.clientProxy.timeoutFor(service))),
+        ).catch(handleProxySendError);
     }
 }

@@ -1,16 +1,35 @@
 import { Controller } from '@nestjs/common';
-import { MessagePattern, Payload } from '@nestjs/microservices';
-
-import { InventoryPattern } from 'lib/modules/proxy';
-import { BasePayload, InventoryContext, TransferStatus } from 'lib/shared';
-
-import { IQuerySearch, IReviewReturnData, ITransferRequestData } from '../../domain/interfaces/inventory.interface';
+import { MessagePattern, Payload, Transport } from '@nestjs/microservices';
+import type { UnitRef } from '../../domain/interfaces/catalog-item.interface';
+import type { Equipment, Page } from '../../domain/interfaces/inventory.interface';
+import type { Transfer } from '../../domain/interfaces/transfer.interface';
+import type { AuthUser } from 'lib/dto/auth-user.interface';
+import { rpcValidationPipe } from 'lib/validation/rpc-validation.pipe';
+import { VersionIdDto } from '../dtos/common.dto';
+import {
+    CreateImportDto,
+    CreateReviewReturnDto,
+    CreateTransferDto,
+    CreateTransferReceiptDto,
+    GenerateReportDto,
+    ImportTemplateDto,
+    ListPendingReviewsDto,
+    ListTransfersDto,
+    SearchEquipmentDto,
+    SearchInventoryDto,
+    TransferIdDto,
+    VerifyImportDto,
+} from '../dtos/operations.dto';
+import type { VersionView } from '../mappers/version-view.mapper';
 import { ImportService } from '../services/import.service';
+import type { ImportBatchSummary } from '../services/import.service';
 import { QueryService } from '../services/query.service';
+import type { InventorySearchItem } from '../services/query.service';
 import { ReviewService } from '../services/review.service';
 import { TransferService } from '../services/transfer.service';
+import type { TransferView } from '../services/transfer.service';
 
-/** Revisión, traslados, carga masiva y consultas. */
+/** Revisión, traslados, carga masiva, consultas y reportes. */
 @Controller()
 export class OperationsController {
     constructor(
@@ -20,68 +39,120 @@ export class OperationsController {
         private readonly queryService: QueryService,
     ) {}
 
-    @MessagePattern(InventoryPattern.REV_PENDING_LIST)
-    pending(@Payload() payload: BasePayload<{ page?: number; size?: number; unitId?: string }>) {
-        return this.reviewService.pending(payload.data ?? {}, payload.user);
+    @MessagePattern('LIST_PENDING_REVIEWS', Transport.TCP)
+    async pending(
+        @Payload('body', rpcValidationPipe) body: ListPendingReviewsDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<Page<VersionView & { unit: UnitRef | null }>> {
+        return this.reviewService.pending(body, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.REV_APPROVE)
-    approve(@Payload() payload: BasePayload<{ versionId: string }>) {
-        return this.reviewService.approve(payload.data.versionId, payload.user);
+    @MessagePattern('CREATE_APPROVAL', Transport.TCP)
+    async approve(
+        @Payload('body', rpcValidationPipe) body: VersionIdDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<VersionView> {
+        return this.reviewService.approve(body.versionId, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.REV_RETURN)
-    return(@Payload() payload: BasePayload<IReviewReturnData>) {
-        return this.reviewService.return(payload.data, payload.user);
+    @MessagePattern('CREATE_REVIEW_RETURN', Transport.TCP)
+    async returnVersion(
+        @Payload('body', rpcValidationPipe) body: CreateReviewReturnDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<VersionView> {
+        return this.reviewService.return(body, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.TRA_REQUEST)
-    requestTransfer(@Payload() payload: BasePayload<ITransferRequestData>) {
-        return this.transferService.request(payload.data, payload.user);
+    @MessagePattern('CREATE_TRANSFER', Transport.TCP)
+    async requestTransfer(
+        @Payload('body', rpcValidationPipe) body: CreateTransferDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<Transfer> {
+        return this.transferService.request(body, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.TRA_RECEIVE)
-    receiveTransfer(@Payload() payload: BasePayload<{ transferId: string; notes?: string }>) {
-        return this.transferService.receive(payload.data.transferId, payload.data.notes, payload.user);
+    @MessagePattern('CREATE_TRANSFER_RECEIPT', Transport.TCP)
+    async receiveTransfer(
+        @Payload('body', rpcValidationPipe) body: CreateTransferReceiptDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<Transfer> {
+        return this.transferService.receive(body, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.TRA_CANCEL)
-    cancelTransfer(@Payload() payload: BasePayload<{ transferId: string }>) {
-        return this.transferService.cancel(payload.data.transferId, payload.user);
+    @MessagePattern('CREATE_TRANSFER_CANCELLATION', Transport.TCP)
+    async cancelTransfer(
+        @Payload('body', rpcValidationPipe) body: TransferIdDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<Transfer> {
+        return this.transferService.cancel(body.transferId, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.TRA_LIST)
-    listTransfers(@Payload() payload: BasePayload<{ status?: TransferStatus; direction?: 'in' | 'out'; page?: number; size?: number }>) {
-        return this.transferService.list(payload.data ?? {}, payload.user);
+    @MessagePattern('LIST_TRANSFERS', Transport.TCP)
+    async listTransfers(
+        @Payload('body', rpcValidationPipe) body: ListTransfersDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<Page<TransferView>> {
+        return this.transferService.list(body, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.INV_EQUIPMENT_SEARCH)
-    searchEquipment(@Payload() payload: BasePayload<{ unitId: string; code: string }>) {
-        return this.transferService.searchEquipment(payload.data, payload.user);
+    @MessagePattern('SEARCH_EQUIPMENT', Transport.TCP)
+    async searchEquipment(
+        @Payload('body', rpcValidationPipe) body: SearchEquipmentDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<Equipment[]> {
+        return this.transferService.searchEquipment(body, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.IMP_TEMPLATE)
-    template(@Payload() payload: BasePayload<{ context: InventoryContext }>) {
-        return this.importService.template(payload.data.context);
+    @MessagePattern('GENERATE_IMPORT_TEMPLATE', Transport.TCP)
+    async template(
+        @Payload('body', rpcValidationPipe) body: ImportTemplateDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<{ fileName: string; contentBase64: string }> {
+        return this.importService.template(body.context, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.IMP_VALIDATE)
-    validateImport(@Payload() payload: BasePayload<{ unitId: string; context: InventoryContext; fileName: string; contentBase64: string }>) {
-        return this.importService.validate(payload.data, payload.user);
+    @MessagePattern('VERIFY_IMPORT', Transport.TCP)
+    async validateImport(
+        @Payload('body', rpcValidationPipe) body: VerifyImportDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<ImportBatchSummary> {
+        return this.importService.validate(body, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.IMP_CONFIRM)
-    confirmImport(@Payload() payload: BasePayload<{ batchId: string; rowVersion: number }>) {
-        return this.importService.confirm(payload.data.batchId, payload.data.rowVersion, payload.user);
+    @MessagePattern('CREATE_IMPORT', Transport.TCP)
+    async confirmImport(
+        @Payload('body', rpcValidationPipe) body: CreateImportDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<{ batchId: string; imported: number; rowVersion: number }> {
+        return this.importService.confirm(body, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.CON_SEARCH)
-    search(@Payload() payload: BasePayload<IQuerySearch>) {
-        return this.queryService.search(payload.data ?? {}, payload.user);
+    @MessagePattern('SEARCH_INVENTORY', Transport.TCP)
+    async search(
+        @Payload('body', rpcValidationPipe) body: SearchInventoryDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<Page<InventorySearchItem> & { catalogLabels: Record<string, string> }> {
+        return this.queryService.search(body, { requestId, user });
     }
 
-    @MessagePattern(InventoryPattern.REP_EXPORT)
-    export(@Payload() payload: BasePayload<IQuerySearch & { includeSensitive?: boolean }>) {
-        return this.queryService.export(payload.data ?? {}, payload.user);
+    @MessagePattern('GENERATE_REPORT', Transport.TCP)
+    async export(
+        @Payload('body', rpcValidationPipe) body: GenerateReportDto,
+        @Payload('requestId') requestId: string,
+        @Payload('user') user: AuthUser,
+    ): Promise<{ fileName: string; contentBase64: string }> {
+        return this.queryService.export(body, { requestId, user });
     }
 }

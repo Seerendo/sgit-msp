@@ -1,24 +1,22 @@
-import { LoggerModule } from 'nestjs-pino';
-
-import { pinoOptions } from 'lib/config';
-import { RpcAllExceptionsFilter } from 'lib/shared/middlewares';
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
-import { APP_FILTER } from '@nestjs/core';
+import { APP_INTERCEPTOR } from '@nestjs/core';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
-
+import { LoggerModule } from 'nestjs-pino';
+import { pinoOptions } from 'lib/logging/pino.logging';
+import { MicroserviceLoggingInterceptor } from 'lib/logging/logging.interceptor';
 import { ApplicationModule } from './application/application.module';
-import { dataSourceConfig } from './infrastructure/config/datasource.config';
 import { InfrastructureModule } from './infrastructure/infrastructure.module';
+import { dataSourceConfig } from './infrastructure/config/datasource.config';
 
 @Module({
     imports: [
-        ConfigModule.forRoot({ isGlobal: true, envFilePath: '.env' }),
         LoggerModule.forRoot(pinoOptions),
-        TypeOrmModule.forRootAsync({ useFactory: dataSourceConfig }),
+        ConfigModule.forRoot({ isGlobal: true, envFilePath: '.env' }),
+        TypeOrmModule.forRootAsync({ inject: [ConfigService], useFactory: dataSourceConfig }),
         InfrastructureModule,
         ApplicationModule,
     ],
-    providers: [{ provide: APP_FILTER, useClass: RpcAllExceptionsFilter }],
+    providers: [{ provide: APP_INTERCEPTOR, useClass: MicroserviceLoggingInterceptor }],
 })
 export class AppModule {}

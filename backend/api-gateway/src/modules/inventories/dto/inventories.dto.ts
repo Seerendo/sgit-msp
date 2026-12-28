@@ -17,10 +17,11 @@ import {
     ValidateNested,
 } from 'class-validator';
 
-import { EvaluationAnswer, InventoryContext } from 'lib/shared';
+import { InventoryContext } from 'lib/shared/constants/inventory-contexts';
+import { EvaluationAnswer } from 'lib/shared/constants/inventory.enums';
 
 /** Control de concurrencia (RN-14): versión del borrador que el cliente editó. */
-export class RowVersionDto {
+class RowVersionDto {
     @ApiPropertyOptional({ description: 'row_version del borrador leído por el cliente' })
     @IsOptional()
     @IsInt()

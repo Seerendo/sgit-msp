@@ -1,7 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsDateString, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 
-import { PaginationDto } from 'lib/shared';
+import { PaginationDto } from 'lib/shared/dtos/pagination.dto';
 
 /** AUD-01 */
 export class AuditQueryDto extends PaginationDto {

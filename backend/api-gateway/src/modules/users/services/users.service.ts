@@ -1,7 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 
-import { OrganizationPattern, SecurityPattern } from 'lib/modules/proxy';
-import { AuthUser } from 'lib/shared';
+import type { RequestContext } from 'lib/context/request-context';
 
 import { IdentityService } from '../../common/services/identity.service';
 import { MsClientService } from '../../common/services/ms-client.service';
@@ -21,41 +20,39 @@ export class UsersService {
         return result;
     }
 
-    paginate(query: UserQueryDto, user: AuthUser) {
-        return this.ms.send(this.ms.security, SecurityPattern.SEC_USERS_PAGINATED, query, user);
+    paginate(query: UserQueryDto, requestContext: RequestContext) {
+        return this.ms.send('SECURITY', 'LIST_USERS', query, requestContext);
     }
-    find(id: string, user: AuthUser) {
-        return this.ms.send(this.ms.security, SecurityPattern.SEC_USER_FIND, { id }, user);
+    find(id: string, requestContext: RequestContext) {
+        return this.ms.send('SECURITY', 'GET_USER', { id }, requestContext);
     }
-    create(dto: CreateUserDto, user: AuthUser) {
-        return this.ms.send(this.ms.security, SecurityPattern.SEC_USER_CREATE, dto, user);
+    create(dto: CreateUserDto, requestContext: RequestContext) {
+        return this.ms.send('SECURITY', 'CREATE_USER', dto, requestContext);
     }
-    update(id: string, dto: UpdateUserDto, user: AuthUser) {
-        return this.refreshing(this.ms.send(this.ms.security, SecurityPattern.SEC_USER_UPDATE, { id, changes: dto }, user));
+    update(id: string, dto: UpdateUserDto, requestContext: RequestContext) {
+        return this.refreshing(this.ms.send('SECURITY', 'UPDATE_USER', { id, ...dto }, requestContext));
     }
-    getUnits(userId: string, user: AuthUser) {
-        return this.ms.send(this.ms.security, SecurityPattern.SEC_USER_UNITS_GET, { userId }, user);
+    getUnits(userId: string, requestContext: RequestContext) {
+        return this.ms.send('SECURITY', 'GET_USER_UNITS', { userId }, requestContext);
     }
     /** ADM-03: solo se asignan unidades organizacionales existentes. */
-    async setUnits(userId: string, dto: SetUserUnitsDto, user: AuthUser) {
+    async setUnits(userId: string, dto: SetUserUnitsDto, requestContext: RequestContext) {
         const unitIds = [...new Set(dto.unitIds)];
         if (unitIds.length) {
-            const found = await this.ms.send<{ id: string }[]>(this.ms.organization, OrganizationPattern.ORG_UNITS_BY_IDS, { ids: unitIds }, user);
+            const found = await this.ms.send<{ id: string }[]>('ORGANIZATION', 'LIST_UNITS_BY_IDS', { ids: unitIds }, requestContext);
             const known = new Set((found ?? []).map((u) => u.id));
             const missing = unitIds.filter((id) => !known.has(id));
             if (missing.length) throw new BadRequestException({ message: 'Unidades organizacionales inexistentes', data: missing });
         }
-        return this.refreshing(this.ms.send(this.ms.security, SecurityPattern.SEC_USER_UNITS_SET, { userId, unitIds }, user));
+        return this.refreshing(this.ms.send('SECURITY', 'UPDATE_USER_UNITS', { userId, unitIds }, requestContext));
     }
-    profiles(user: AuthUser) {
-        return this.ms.send(this.ms.security, SecurityPattern.SEC_PROFILES_LIST, {}, user);
+    profiles(requestContext: RequestContext) {
+        return this.ms.send('SECURITY', 'LIST_PROFILES', {}, requestContext);
     }
-    permissionsCatalog(user: AuthUser) {
-        return this.ms.send(this.ms.security, SecurityPattern.SEC_PERMISSIONS_CATALOG, {}, user);
+    permissionsCatalog(requestContext: RequestContext) {
+        return this.ms.send('SECURITY', 'LIST_PERMISSIONS', {}, requestContext);
     }
-    setPermissions(profileId: string, dto: SetProfilePermissionsDto, user: AuthUser) {
-        return this.refreshing(
-            this.ms.send(this.ms.security, SecurityPattern.SEC_PROFILE_SET_PERMISSIONS, { profileId, permissions: dto.permissions }, user),
-        );
+    setPermissions(profileId: string, dto: SetProfilePermissionsDto, requestContext: RequestContext) {
+        return this.refreshing(this.ms.send('SECURITY', 'UPDATE_PROFILE_PERMISSIONS', { profileId, permissions: dto.permissions }, requestContext));
     }
 }

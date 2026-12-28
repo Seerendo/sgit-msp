@@ -1,167 +1,85 @@
-import { Injectable } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, Repository } from 'typeorm';
+import { Inject, Injectable } from '@nestjs/common';
+import { EDITABLE_STATUSES, InventoryVersionStatus } from '../../domain/constants/inventory-status';
+import { AUDIT_LOG } from '../../domain/interfaces/audit-log.interface';
+import type { AuditLog } from '../../domain/interfaces/audit-log.interface';
+import type { InventoryVersion } from '../../domain/interfaces/inventory.interface';
+import { INVENTORY_REPOSITORY } from '../../domain/interfaces/inventory.repository.interface';
+import type { InventoryRepository, InventoryTransaction } from '../../domain/interfaces/inventory.repository.interface';
+import type { AuthUser } from 'lib/dto/auth-user.interface';
+import { ErrorMessage } from 'lib/errors/error-message.enum';
+import { rpcError } from 'lib/errors/rpc-error.helper';
 
-import { AuditEmitterService } from 'lib/modules/audit';
-import { AuthUser, InventoryVersionStatus } from 'lib/shared';
-import { ErrorMessage, RpcConflictException, RpcNotFoundException } from 'lib/shared/errors';
+const LOCATION = 'DraftService';
 
-import {
-    ContextStateORM,
-    EquipmentRecordORM,
-    EvaluationAnswerORM,
-    InternetLinkORM,
-    InventoryORM,
-    InventoryVersionORM,
-    LanAggregateORM,
-} from '../../infrastructure/dbal/entities';
-import { InventoryErrors } from '../../infrastructure/errors/error-message.enum';
-
-const EDITABLE = [InventoryVersionStatus.EN_EDICION, InventoryVersionStatus.OBSERVADO];
-
-/** Ciclo de vida del borrador (RN-01, RN-02, RN-14). */
+/** Ciclo de vida del borrador (RN-01, RN-02, RN-14), compartido por los casos de uso que lo editan. */
 @Injectable()
 export class DraftService {
     constructor(
-        private readonly dataSource: DataSource,
-        private readonly audit: AuditEmitterService,
-        @InjectRepository(InventoryORM) private readonly inventories: Repository<InventoryORM>,
-        @InjectRepository(InventoryVersionORM) private readonly versions: Repository<InventoryVersionORM>,
+        @Inject(INVENTORY_REPOSITORY) private readonly inventoryRepository: InventoryRepository,
+        @Inject(AUDIT_LOG) private readonly auditLog: AuditLog,
     ) {}
 
-    async getInventory(unitId: string, em: EntityManager = this.dataSource.manager) {
-        let inventory = await em.findOneBy(InventoryORM, { unitId });
-        if (!inventory) {
-            await em.createQueryBuilder().insert().into(InventoryORM).values({ unitId }).orIgnore().execute();
-            inventory = await em.findOneByOrFail(InventoryORM, { unitId });
-        }
-        return inventory;
+    // Abre (o devuelve) el borrador de la unidad; si hay versión aprobada, la copia como base
+    async open(transaction: InventoryTransaction, unitId: string, actor: AuthUser, requestId: string): Promise<InventoryVersion> {
+        const { id } = await transaction.findOrCreateInventory(unitId);
+        const inventory = await transaction.lockInventory(id);
+        if (inventory.draftVersionId) return transaction.getVersion(inventory.draftVersionId);
+
+        const number = inventory.lastNumber + 1;
+        const draft = await transaction.createVersion({
+            inventoryId: inventory.id,
+            unitId,
+            number,
+            basedOnVersionId: inventory.currentVersionId,
+            createdBy: actor.sub,
+            createdByUsername: actor.username,
+        });
+        if (inventory.currentVersionId) await transaction.copyVersionContent(inventory.currentVersionId, draft.id);
+        await transaction.updateInventory(inventory.id, { draftVersionId: draft.id, lastNumber: number });
+        void this.auditLog.record(requestId, {
+            action: 'INVENTORY_DRAFT_OPENED',
+            entity: 'inventory_version',
+            entityId: draft.id,
+            unitId,
+            actorId: actor.sub,
+            actorUsername: actor.username,
+            after: { number },
+        });
+        return draft;
     }
 
-    async findVersion(versionId: string) {
-        const v = await this.versions.findOneBy({ id: versionId });
-        if (!v) throw new RpcNotFoundException(InventoryErrors.VERSION_NOT_FOUND);
-        return v;
-    }
-
-    /** Abre (o devuelve) el borrador; si existe versión aprobada, la copia como base. */
-    async openDraft(unitId: string, user: AuthUser, em?: EntityManager): Promise<InventoryVersionORM> {
-        const run = async (m: EntityManager) => {
-            const inventory = await this.getInventory(unitId, m);
-            await m.createQueryBuilder(InventoryORM, 'i').setLock('pessimistic_write').where('i.id = :id', { id: inventory.id }).getOne();
-            const fresh = await m.findOneByOrFail(InventoryORM, { id: inventory.id });
-            if (fresh.draftVersionId) return m.findOneByOrFail(InventoryVersionORM, { id: fresh.draftVersionId });
-
-            const number = fresh.lastNumber + 1;
-            const draft = await m.save(
-                m.create(InventoryVersionORM, {
-                    inventoryId: fresh.id,
-                    unitId,
-                    number,
-                    status: InventoryVersionStatus.EN_EDICION,
-                    basedOnVersionId: fresh.currentVersionId,
-                    createdBy: user.sub,
-                    createdByUsername: user.username,
-                }),
-            );
-            if (fresh.currentVersionId) await this.copyContent(m, fresh.currentVersionId, draft.id);
-            await m.update(InventoryORM, fresh.id, { draftVersionId: draft.id, lastNumber: number });
-            this.audit.record({
-                source: 'ms-inventory',
-                action: 'INVENTORY_DRAFT_OPENED',
-                entity: 'inventory_version',
-                entityId: draft.id,
-                unitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                after: { number },
-            });
-            return draft;
-        };
-        return em ? run(em) : this.dataSource.transaction(run);
-    }
-
-    /**
-     * Devuelve el borrador editable bloqueándolo y verificando la versión esperada (RN-14).
-     * Un borrador OBSERVADO vuelve a EN_EDICION al editarse (RN-02).
-     */
-    async lockEditableDraft(em: EntityManager, unitId: string, expectedRowVersion?: number): Promise<InventoryVersionORM> {
-        const inventory = await this.getInventory(unitId, em);
-        if (!inventory.draftVersionId) throw new RpcConflictException(InventoryErrors.NO_DRAFT);
-        const draft = await em
-            .createQueryBuilder(InventoryVersionORM, 'v')
-            .setLock('pessimistic_write')
-            .where('v.id = :id', { id: inventory.draftVersionId })
-            .getOneOrFail();
-        if (!EDITABLE.includes(draft.status)) throw new RpcConflictException(InventoryErrors.NOT_EDITABLE);
+    // Borrador editable bloqueado hasta el fin de la transacción, en la versión que el cliente editó (RN-14)
+    async lockEditable(transaction: InventoryTransaction, unitId: string, expectedRowVersion: number | undefined): Promise<InventoryVersion> {
+        const inventory = await transaction.findOrCreateInventory(unitId);
+        if (!inventory.draftVersionId) throw rpcError(ErrorMessage.NO_DRAFT, LOCATION, 'lockEditable');
+        const draft = await transaction.lockVersion(inventory.draftVersionId);
+        if (!draft) throw rpcError(ErrorMessage.NO_DRAFT, LOCATION, 'lockEditable');
+        if (!EDITABLE_STATUSES.includes(draft.status)) throw rpcError(ErrorMessage.NOT_EDITABLE, LOCATION, 'lockEditable');
         if (expectedRowVersion !== undefined && expectedRowVersion !== null && Number(expectedRowVersion) !== draft.rowVersion) {
-            throw new RpcConflictException(ErrorMessage.CONCURRENCY, { currentRowVersion: draft.rowVersion });
+            throw rpcError(ErrorMessage.CONCURRENCY, LOCATION, 'lockEditable', { currentRowVersion: draft.rowVersion });
         }
         return draft;
     }
 
-    /** Marca modificación del borrador: incrementa row_version y normaliza estado. */
-    async touch(em: EntityManager, draft: InventoryVersionORM) {
-        await em
-            .createQueryBuilder()
-            .update(InventoryVersionORM)
-            .set({ status: InventoryVersionStatus.EN_EDICION, rowVersion: () => 'row_version + 1', updatedAt: () => 'now()' })
-            .where('id = :id', { id: draft.id })
-            .execute();
+    // Marca la modificación del borrador: incrementa rowVersion y un borrador OBSERVADO vuelve a EN_EDICION (RN-02)
+    async touch(transaction: InventoryTransaction, draft: InventoryVersion): Promise<number> {
+        await transaction.updateVersion(draft.id, { status: InventoryVersionStatus.EN_EDICION });
         return draft.rowVersion + 1;
     }
 
-    /** Copia el contenido completo de una versión en otra. */
-    async copyContent(em: EntityManager, fromVersionId: string, toVersionId: string, excludeEquipmentIds: string[] = []) {
-        const answers = await em.findBy(EvaluationAnswerORM, { versionId: fromVersionId });
-        if (answers.length)
-            await em.insert(
-                EvaluationAnswerORM,
-                answers.map(({ id: _id, updatedAt: _u, ...a }) => ({ ...a, versionId: toVersionId })),
-            );
-
-        const states = await em.findBy(ContextStateORM, { versionId: fromVersionId });
-        if (states.length)
-            await em.insert(
-                ContextStateORM,
-                states.map(({ id: _id, ...s }) => ({ ...s, versionId: toVersionId })),
-            );
-
-        const records = (await em.findBy(EquipmentRecordORM, { versionId: fromVersionId })).filter(
-            (r) => !excludeEquipmentIds.includes(r.equipmentId),
-        );
-        if (records.length)
-            await em.insert(
-                EquipmentRecordORM,
-                records.map(({ id: _id, updatedAt: _u, equipment: _e, ...r }) => ({ ...r, versionId: toVersionId })),
-            );
-
-        const lans = await em.findBy(LanAggregateORM, { versionId: fromVersionId });
-        if (lans.length)
-            await em.insert(
-                LanAggregateORM,
-                lans.map(({ id: _id, ...l }) => ({ ...l, versionId: toVersionId })),
-            );
-
-        const links = await em.findBy(InternetLinkORM, { versionId: fromVersionId });
-        if (links.length)
-            await em.insert(
-                InternetLinkORM,
-                links.map(({ id: _id, ...l }) => ({ ...l, versionId: toVersionId })),
-            );
-    }
-
-    /** Resuelve "draft" | "current" | <versionId> a una versión concreta de la unidad. */
-    async resolveVersion(unitId: string, selector: string = 'current'): Promise<InventoryVersionORM | null> {
-        const inventory = await this.getInventory(unitId);
+    // "draft" | "current" | id de versión de la unidad; null si la unidad aún no tiene esa versión
+    async resolve(unitId: string, selector: string): Promise<InventoryVersion | null> {
+        const inventory = await this.inventoryRepository.findOrCreateInventory(unitId);
         const id = selector === 'draft' ? inventory.draftVersionId : selector === 'current' ? inventory.currentVersionId : selector;
         if (!id) return null;
-        const v = await this.versions.findOneBy({ id, unitId });
-        if (!v) throw new RpcNotFoundException(InventoryErrors.VERSION_NOT_FOUND);
-        return v;
+        const version = await this.inventoryRepository.findVersion(id);
+        if (!version || version.unitId !== unitId) throw rpcError(ErrorMessage.VERSION_NOT_FOUND, LOCATION, 'resolve');
+        return version;
     }
 
-    versionsOf(unitIds: string[]) {
-        return this.versions.find({ where: { unitId: In(unitIds) }, order: { number: 'DESC' } });
+    async find(versionId: string): Promise<InventoryVersion> {
+        const version = await this.inventoryRepository.findVersion(versionId);
+        if (!version) throw rpcError(ErrorMessage.VERSION_NOT_FOUND, LOCATION, 'find');
+        return version;
     }
 }

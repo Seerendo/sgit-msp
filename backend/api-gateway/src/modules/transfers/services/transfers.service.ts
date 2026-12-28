@@ -1,7 +1,6 @@
 import { Injectable } from '@nestjs/common';
 
-import { InventoryPattern } from 'lib/modules/proxy';
-import { AuthUser } from 'lib/shared';
+import type { RequestContext } from 'lib/context/request-context';
 
 import { MsClientService } from '../../common/services/ms-client.service';
 import { ReceiveTransferDto, RequestTransferDto, TransferQueryDto } from '../dto/transfers.dto';
@@ -10,16 +9,18 @@ import { ReceiveTransferDto, RequestTransferDto, TransferQueryDto } from '../dto
 export class TransfersService {
     constructor(private readonly ms: MsClientService) {}
 
-    list(query: TransferQueryDto, user: AuthUser) {
-        return this.ms.send(this.ms.inventory, InventoryPattern.TRA_LIST, query, user);
+    list(query: TransferQueryDto, requestContext: RequestContext) {
+        // El listado no filtra por texto: search (de PaginationDto) no se envía al microservicio
+        const { search: _search, ...filters } = query;
+        return this.ms.send('INVENTORY', 'LIST_TRANSFERS', filters, requestContext);
     }
-    request(dto: RequestTransferDto, user: AuthUser) {
-        return this.ms.send(this.ms.inventory, InventoryPattern.TRA_REQUEST, dto, user);
+    request(dto: RequestTransferDto, requestContext: RequestContext) {
+        return this.ms.send('INVENTORY', 'CREATE_TRANSFER', dto, requestContext);
     }
-    receive(transferId: string, dto: ReceiveTransferDto, user: AuthUser) {
-        return this.ms.send(this.ms.inventory, InventoryPattern.TRA_RECEIVE, { transferId, notes: dto.notes }, user);
+    receive(transferId: string, dto: ReceiveTransferDto, requestContext: RequestContext) {
+        return this.ms.send('INVENTORY', 'CREATE_TRANSFER_RECEIPT', { transferId, notes: dto.notes }, requestContext);
     }
-    cancel(transferId: string, user: AuthUser) {
-        return this.ms.send(this.ms.inventory, InventoryPattern.TRA_CANCEL, { transferId }, user);
+    cancel(transferId: string, requestContext: RequestContext) {
+        return this.ms.send('INVENTORY', 'CREATE_TRANSFER_CANCELLATION', { transferId }, requestContext);
     }
 }

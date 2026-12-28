@@ -1,7 +1,9 @@
-import { Controller, Get, HttpCode, Post } from '@nestjs/common';
+import { Controller, Get, HttpCode, Post, Version } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { SwaggerResponses } from 'lib/responses/jsend.doc';
 
-import { AuthUser, CurrentUser } from 'lib/shared';
+import { Ctx } from 'lib/context/request-context';
+import type { RequestContext } from 'lib/context/request-context';
 
 import { AuthService } from '../services/auth.service';
 
@@ -16,15 +18,19 @@ export class AuthController {
     constructor(private readonly authService: AuthService) {}
 
     @Get('me')
+    @Version('1')
+    @SwaggerResponses()
     @ApiOperation({ summary: 'Usuario SGIT de la sesión: perfil, permisos y unidades asignadas' })
-    me(@CurrentUser() user: AuthUser) {
-        return this.authService.me(user);
+    me(@Ctx() requestContext: RequestContext) {
+        return this.authService.me(requestContext);
     }
 
     @Post('session')
+    @Version('1')
+    @SwaggerResponses()
     @HttpCode(200)
     @ApiOperation({ summary: 'Registra el ingreso al sistema tras autenticarse en Keycloak (auditoría y último ingreso)' })
-    startSession(@CurrentUser() user: AuthUser) {
-        return this.authService.startSession(user);
+    startSession(@Ctx() requestContext: RequestContext) {
+        return this.authService.startSession(requestContext);
     }
 }

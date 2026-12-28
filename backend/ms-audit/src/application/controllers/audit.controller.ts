@@ -1,29 +1,31 @@
 import { Controller } from '@nestjs/common';
-import { EventPattern, MessagePattern, Payload } from '@nestjs/microservices';
-
-import { AuditPattern } from 'lib/modules/proxy';
-import { AuditEvent, BasePayload } from 'lib/shared';
-
-import { IAuditSearch } from '../../domain/interfaces/audit.interface';
-import { AuditService } from '../services/audit.service';
+import { EventPattern, MessagePattern, Payload, Transport } from '@nestjs/microservices';
+import type { AuthUser } from 'lib/dto/auth-user.interface';
+import { rpcValidationPipe } from 'lib/validation/rpc-validation.pipe';
+import type { Page } from '../../domain/interfaces/audit-filter.interface';
+import { CreateAuditEventDto } from '../dtos/create-audit-event.dto';
+import { SearchAuditEventsDto } from '../dtos/search-audit-events.dto';
+import type { AuditEventView } from '../interfaces/audit-event-view.interface';
+import { AuditEventService } from '../services/audit-event.service';
 
 @Controller()
 export class AuditController {
-    constructor(private readonly auditService: AuditService) {}
+    constructor(private readonly auditEventService: AuditEventService) {}
 
-    /** Evento asíncrono emitido por el resto de microservicios. */
-    @EventPattern(AuditPattern.AUD_RECORD)
-    record(@Payload() event: AuditEvent) {
-        return this.auditService.record(event);
+    // Evento asíncrono que emiten los demás microservicios: no hay respuesta
+    @EventPattern('CREATE_AUDIT_EVENT', Transport.TCP)
+    async record(@Payload('body', rpcValidationPipe) body: CreateAuditEventDto): Promise<void> {
+        return this.auditEventService.record(body);
     }
 
-    @MessagePattern(AuditPattern.AUD_SEARCH)
-    search(@Payload() payload: BasePayload<IAuditSearch>) {
-        return this.auditService.search(payload.data ?? {}, payload.user);
+    @MessagePattern('SEARCH_AUDIT_EVENTS', Transport.TCP)
+    async search(@Payload('body', rpcValidationPipe) body: SearchAuditEventsDto, @Payload('user') user: AuthUser): Promise<Page<AuditEventView>> {
+        const { page, size, search: _search, ...filter } = body;
+        return this.auditEventService.search(filter, { page, size }, user);
     }
 
-    @MessagePattern(AuditPattern.AUD_ACTIONS)
-    actions() {
-        return this.auditService.actions();
+    @MessagePattern('LIST_AUDIT_ACTIONS', Transport.TCP)
+    async actions(): Promise<string[]> {
+        return this.auditEventService.actions();
     }
 }

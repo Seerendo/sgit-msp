@@ -1,7 +1,7 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { IsBase64, IsEnum, IsInt, IsNotEmpty, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
 
-import { InventoryContext } from 'lib/shared';
+import { InventoryContext } from 'lib/shared/constants/inventory-contexts';
 
 /** IMP-01: archivo .xlsx en base64 (máx. ~10 MB). */
 export class ValidateImportDto {

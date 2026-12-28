@@ -1,39 +1,45 @@
 # Arquitectura SGIT-MSP
 
-## Backend (NestJS 11, estructura tipo `mpi-api`)
+## Backend (NestJS 12, capas hexagonales por microservicio)
 
 Cada servicio es un proyecto NestJS independiente (su propio `package.json`, `tsconfig`, `Dockerfile`, `.env` y
-`node_modules`); no hay monorepo ni librería compartida.
+`node_modules`); no hay monorepo, librería compartida ni importaciones entre microservicios. La configuración de
+Prettier, ESLint y Knip es la misma en todos. Sigue las skills de `portal-vacunas/skills`.
 
 ```
 backend/
-├─ api-gateway/           HTTP (Fastify) · JWT + permisos · JSend · Swagger
-│  ├─ src/{main.ts, app.module.ts, modules/<dominio>/{controllers,dto,services}}
-│  └─ lib/                utilidades propias del servicio (alias `lib/*`)
-├─ ms-security/           usuarios, perfiles, permisos, unidades asignadas; sincroniza cuentas con Keycloak
-├─ ms-organization/       jerarquía MSP → PC/DP → OT → establecimiento, contextos por tipo
-├─ ms-catalog/            catálogos institucionales/tecnológicos, solicitudes (RN-12)
-├─ ms-inventory/          inventarios versionados, contextos INV-01…08, revisión, traslados,
-│                         carga masiva, consultas/exportación
-├─ ms-audit/              bitácora append-only (eventos fire-and-forget)
-│  ├─ src/{main.ts, app.module.ts, application/{controllers,services,helpers},
-│  │       domain/{interfaces,models}, infrastructure/{config,dbal,errors,...}}
-│  ├─ lib/{config,modules/{proxy,audit},shared/{constants,errors,helpers,...}}
-│  └─ package.json · nest-cli.json · tsconfig*.json · Dockerfile · .env.example
-├─ db-init/  keycloak/    inicialización de PostgreSQL y realm de Keycloak
-├─ keycloak-config.sh     ajusta el realm a las URL del .env en cada `up`
-└─ docker-compose.yml · docker-compose.dev.yml (solo infraestructura, para desarrollo) · pm2.json
+├─ api-gateway/           HTTP (Fastify) · JWT + permisos · JSend · Scalar en /docs  (puerto 3000)
+│  ├─ src/{main.ts, app.module.ts, modules/<recurso>/{controllers,dto,services}}
+│  └─ lib/{proxy,responses,logging,context,shared}
+├─ ms-security/           usuarios, perfiles, permisos, unidades asignadas; Keycloak    (30000)
+├─ ms-organization/       jerarquía MSP → PC/DP → OT → establecimiento, contextos       (30001)
+├─ ms-catalog/            catálogos institucionales/tecnológicos, solicitudes (RN-12)   (30002)
+├─ ms-inventory/          inventarios versionados, revisión, traslados, carga masiva,   (30003)
+│                         consultas y exportación
+├─ ms-audit/              bitácora append-only (eventos fire-and-forget)                (30004)
+│  ├─ src/domain/{constants,interfaces,services}        reglas puras: sin Nest, sin lib, sin TypeORM
+│  ├─ src/application/{controllers,dtos,mappers,services}  casos de uso; dependen de puertos del dominio
+│  ├─ src/infrastructure/{dal,proxy,config,...}         adaptadores (TypeORM, clientes TCP, exceljs, Keycloak)
+│  └─ lib/{errors,logging,validation,dto}               catálogo de errores, pino, pipe de validación RPC
+├─ db-init/               esquemas y tablas (03-tables.sql) · keycloak/  realm
+├─ keycloak-config.sh     ajusta el realm a cualquier dirección en cada `up`
+└─ docker-compose.yml     incluye el de cada servicio · docker-compose.dev.yml (solo infraestructura) · pm2.json
 ```
 
-`lib/` de cada servicio contiene solo la parte de lo que antes era `libs/core` que ese servicio usa (proxy TCP y sus
-patrones, errores RPC, constantes de dominio, helpers, logging pino); se podó con Knip. Ejemplo: `ms-audit` solo conoce
-`AuditPattern` y no tiene cliente TCP, porque no llama a nadie. Al cambiar un contrato compartido (patrones TCP,
-permisos, definiciones de contextos) hay que replicarlo en el `lib/` de cada servicio que lo usa, y
-`npm run resolve:audit` (Knip) debe quedar sin hallazgos en `lib/`. La regla `enumMembers` de Knip está desactivada: los miembros de enums que se validan por reflexión (`@IsEnum`, `ParseEnumPipe`, `Object.values`) parecen no usados y podarlos rompe la validación en tiempo de ejecución.
-
 Decisiones:
-- **NestJS 11** (CommonJS): NestJS 12 es solo ESM y rompe parte del ecosistema usado.
+- **Contrato TCP**: patrones `VERBO_RECURSO` (`LIST_TRANSFERS`, `CREATE_APPROVAL`, `GET_AUTH_USER`…) con el sobre
+  `{ requestId, body, user }`. El `requestId` lo genera el gateway (o toma un `x-request-id` válido) y aparece en
+  todos los logs; `user` es el usuario SGIT autenticado.
+- **Errores**: cada microservicio tiene su catálogo (`lib/errors/error-message.enum.ts`) y responde
+  `RpcBaseException { message, httpStatus, cause, data }`. El gateway lo traduce a JSend y pasa `data` en los 4xx:
+  validaciones (400), `currentRowVersion` (409, RN-14), contextos pendientes del envío (422), códigos duplicados.
+- **Puertos y adaptadores**: el dominio declara interfaces con un token `Symbol`; `InfrastructureModule` (global) los
+  enlaza con sus implementaciones. Las pruebas unitarias del dominio y de los casos de uso no necesitan base de datos.
+- **Logs**: nestjs-pino con enmascarado de secretos y datos personales (`lib/logging/mask.ts`) y un logger de
+  TypeORM que no escribe parámetros de las consultas.
 - **PostgreSQL 17**, una base `sgit` con un esquema por microservicio; referencias entre esquemas solo por UUID.
+  `synchronize` está desactivado: el esquema se crea con `backend/db-init/03-tables.sql` y cada cambio se versiona
+  como un script SQL nuevo en `db-init/`.
 - **Identidad en Keycloak** (OIDC, realm `sgit`), modelo mixto:
   - Keycloak: credenciales, login (SEG-01), recuperación por correo (SEG-02), cambio de contraseña y contraseña temporal
     (SEG-03), política de contraseñas, bloqueo por intentos fallidos, eventos de login.
@@ -42,11 +48,15 @@ Decisiones:
   - Cliente `sgit-backend`: confidencial con service account (`manage-users`); ms-security lo usa para crear, editar,
     desactivar (y cerrar sesiones) y asignar contraseñas temporales.
   - El gateway valida firma (JWKS), emisor, audiencia y vigencia del token y pide a ms-security el usuario SGIT
-    (`SEC_RESOLVE_IDENTITY`), con caché de `IDENTITY_CACHE_SECONDS` que se vacía al cambiar usuarios, permisos o unidades.
+    (`GET_AUTH_USER`), con caché de `IDENTITY_CACHE_SECONDS` que se vacía al cambiar usuarios, permisos o unidades.
   - Vinculación por `keycloak_id`; un usuario SGIT previo se vincula en su primer ingreso por usuario o correo.
+- **Versionado**: todas las rutas llevan versión en la URI (`/sgit/api/v1/...`, `@Version('1')` en cada endpoint).
+- **Desviaciones conscientes de las skills** (para no romper al frontend): forma de
+  página `{ items, page, size, totalCount, totalPages }`; cuerpo de hasta 15 MB (carga masiva en base64); el gateway
+  valida contra ms-organization las unidades que se asignan a un usuario (ADM-03) antes de llamar a ms-security.
 - **Concurrencia (RN-14)**: cada escritura del borrador envía `rowVersion`; el servidor rechaza con 409 si cambió.
 - **Contrato de formularios**: las definiciones de contextos (`FieldSpec`, preguntas, columnas Excel) viven en
-  `lib/shared/constants` (copia en cada servicio) y se exponen en `GET /inventories/contexts`; el frontend genera los formularios a partir de ellas.
+  `domain/constants` de ms-inventory (y su copia en el gateway para validar la entrada) y se exponen en `GET /inventories/contexts`; el frontend genera los formularios a partir de ellas.
 - **Datos sensibles (RN-15)**: se enmascaran en lectura y se omiten en exportación sin el permiso correspondiente.
 
 ## Frontend (Next.js 16, *screaming architecture*)

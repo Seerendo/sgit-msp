@@ -1,7 +1,6 @@
 import { Injectable } from '@nestjs/common';
 
-import { CatalogPattern } from 'lib/modules/proxy';
-import { AuthUser } from 'lib/shared';
+import type { RequestContext } from 'lib/context/request-context';
 
 import { MsClientService } from '../../common/services/ms-client.service';
 import { CreateCatalogRequestDto, CreateItemDto, ItemQueryDto, RequestQueryDto, ResolveRequestDto, UpdateItemDto } from '../dto/catalogs.dto';
@@ -10,25 +9,25 @@ import { CreateCatalogRequestDto, CreateItemDto, ItemQueryDto, RequestQueryDto, 
 export class CatalogsService {
     constructor(private readonly ms: MsClientService) {}
 
-    catalogs(user: AuthUser) {
-        return this.ms.send(this.ms.catalog, CatalogPattern.CAT_CATALOGS_LIST, {}, user);
+    catalogs(requestContext: RequestContext) {
+        return this.ms.send('CATALOG', 'LIST_CATALOGS', {}, requestContext);
     }
-    items(catalogCode: string, query: ItemQueryDto, user: AuthUser) {
-        return this.ms.send(this.ms.catalog, CatalogPattern.CAT_ITEMS_LIST, { catalogCode, ...query }, user);
+    items(catalogCode: string, query: ItemQueryDto, requestContext: RequestContext) {
+        return this.ms.send('CATALOG', 'LIST_CATALOG_ITEMS', { catalogCode, ...query }, requestContext);
     }
-    createItem(catalogCode: string, dto: CreateItemDto, user: AuthUser) {
-        return this.ms.send(this.ms.catalog, CatalogPattern.CAT_ITEM_CREATE, { catalogCode, ...dto }, user);
+    createItem(catalogCode: string, dto: CreateItemDto, requestContext: RequestContext) {
+        return this.ms.send('CATALOG', 'CREATE_CATALOG_ITEM', { catalogCode, ...dto }, requestContext);
     }
-    updateItem(id: string, dto: UpdateItemDto, user: AuthUser) {
-        return this.ms.send(this.ms.catalog, CatalogPattern.CAT_ITEM_UPDATE, { id, changes: dto }, user);
+    updateItem(id: string, dto: UpdateItemDto, requestContext: RequestContext) {
+        return this.ms.send('CATALOG', 'UPDATE_CATALOG_ITEM', { id, ...dto }, requestContext);
     }
-    createRequest(dto: CreateCatalogRequestDto, user: AuthUser) {
-        return this.ms.send(this.ms.catalog, CatalogPattern.CAT_REQUEST_CREATE, dto, user);
+    createRequest(dto: CreateCatalogRequestDto, requestContext: RequestContext) {
+        return this.ms.send('CATALOG', 'CREATE_CATALOG_REQUEST', dto, requestContext);
     }
-    requests(query: RequestQueryDto, user: AuthUser) {
-        return this.ms.send(this.ms.catalog, CatalogPattern.CAT_REQUESTS_LIST, query, user);
+    requests(query: RequestQueryDto, requestContext: RequestContext) {
+        return this.ms.send('CATALOG', 'LIST_CATALOG_REQUESTS', query, requestContext);
     }
-    resolve(id: string, dto: ResolveRequestDto, user: AuthUser) {
-        return this.ms.send(this.ms.catalog, CatalogPattern.CAT_REQUEST_RESOLVE, { id, ...dto }, user);
+    resolve(id: string, dto: ResolveRequestDto, requestContext: RequestContext) {
+        return this.ms.send('CATALOG', 'UPDATE_CATALOG_REQUEST', { id, ...dto }, requestContext);
     }
 }

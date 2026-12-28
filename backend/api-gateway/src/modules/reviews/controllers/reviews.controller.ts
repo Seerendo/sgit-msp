@@ -1,7 +1,11 @@
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, Version } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { SwaggerResponses } from 'lib/responses/jsend.doc';
 
-import { AppModule, APPROVE, AuthUser, CurrentUser, perm, RequirePermissions, VIEW } from 'lib/shared';
+import { Ctx } from 'lib/context/request-context';
+import type { RequestContext } from 'lib/context/request-context';
+import { APPROVE, AppModule, VIEW, perm } from 'lib/shared/constants/permissions';
+import { RequirePermissions } from 'lib/shared/decorators/require-permissions.decorator';
 
 import { PendingQueryDto, ReturnInventoryDto } from '../dto/reviews.dto';
 import { ReviewsService } from '../services/reviews.service';
@@ -14,23 +18,29 @@ export class ReviewsController {
 
     /** REV-01 */
     @Get('pending')
+    @Version('1')
+    @SwaggerResponses()
     @RequirePermissions(perm(AppModule.REVIEW, VIEW))
-    pending(@Query() query: PendingQueryDto, @CurrentUser() user: AuthUser) {
-        return this.reviewsService.pending(query, user);
+    pending(@Query() query: PendingQueryDto, @Ctx() requestContext: RequestContext) {
+        return this.reviewsService.pending(query, requestContext);
     }
 
     @Post(':versionId/approve')
+    @Version('1')
+    @SwaggerResponses()
     @HttpCode(200)
     @RequirePermissions(perm(AppModule.REVIEW, APPROVE))
-    approve(@Param('versionId', ParseUUIDPipe) versionId: string, @CurrentUser() user: AuthUser) {
-        return this.reviewsService.approve(versionId, user);
+    approve(@Param('versionId', ParseUUIDPipe) versionId: string, @Ctx() requestContext: RequestContext) {
+        return this.reviewsService.approve(versionId, requestContext);
     }
 
     /** REV-02 */
     @Post(':versionId/return')
+    @Version('1')
+    @SwaggerResponses()
     @HttpCode(200)
     @RequirePermissions(perm(AppModule.REVIEW, APPROVE))
-    return(@Param('versionId', ParseUUIDPipe) versionId: string, @Body() dto: ReturnInventoryDto, @CurrentUser() user: AuthUser) {
-        return this.reviewsService.return(versionId, dto, user);
+    return(@Param('versionId', ParseUUIDPipe) versionId: string, @Body() dto: ReturnInventoryDto, @Ctx() requestContext: RequestContext) {
+        return this.reviewsService.return(versionId, dto, requestContext);
     }
 }

@@ -1,191 +1,206 @@
-import { Injectable } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Brackets, DataSource, Repository } from 'typeorm';
-
-import { AuditEmitterService } from 'lib/modules/audit';
-import { assertUnitAccess, AuthUser, pageParams, scopedUnitIds, toPaginated, TransferStatus } from 'lib/shared';
-import { RpcBadRequestException, RpcConflictException, RpcNotFoundException } from 'lib/shared/errors';
-
-import { ITransferRequestData } from '../../domain/interfaces/inventory.interface';
-import { EquipmentORM, EquipmentRecordORM, TransferORM } from '../../infrastructure/dbal/entities';
-import { InventoryErrors } from '../../infrastructure/errors/error-message.enum';
-import { CatalogProxy } from '../../infrastructure/proxies/catalog.proxy';
-import { OrganizationProxy } from '../../infrastructure/proxies/organization.proxy';
+import { Inject, Injectable } from '@nestjs/common';
+import { CatalogCode } from '../../domain/constants/catalog-codes';
+import { TransferStatus } from '../../domain/constants/inventory-status';
+import { EQUIPMENT_SEARCH_LIMIT } from '../../domain/constants/limits';
+import { AUDIT_LOG } from '../../domain/interfaces/audit-log.interface';
+import type { AuditLog } from '../../domain/interfaces/audit-log.interface';
+import type { UnitRef } from '../../domain/interfaces/catalog-item.interface';
+import { ORGANIZATION_DIRECTORY } from '../../domain/interfaces/directory.interface';
+import type { OrganizationDirectory } from '../../domain/interfaces/directory.interface';
+import type { Equipment, Page } from '../../domain/interfaces/inventory.interface';
+import { INVENTORY_REPOSITORY } from '../../domain/interfaces/inventory.repository.interface';
+import type { InventoryRepository } from '../../domain/interfaces/inventory.repository.interface';
+import { TRANSFER_REPOSITORY } from '../../domain/interfaces/transfer.interface';
+import type { Transfer, TransferRepository } from '../../domain/interfaces/transfer.interface';
+import { toPage } from '../../domain/services/pages';
+import { ErrorMessage } from 'lib/errors/error-message.enum';
+import { rpcError, toRpcException } from 'lib/errors/rpc-error.helper';
+import type { CreateTransferDto, CreateTransferReceiptDto, ListTransfersDto, SearchEquipmentDto } from '../dtos/operations.dto';
+import type { RequestContext } from '../interfaces/request-context.interface';
+import { assertUnitAccess, unitScopeOf } from './access';
+import { CatalogLookupService } from './catalog-lookup.service';
 import { DraftService } from './draft.service';
 
-/** Traslados en lugar de eliminación (RN-10): conserva ID, historial y propietario. */
+const LOCATION = 'TransferService';
+
+export interface TransferView extends Transfer {
+    originUnit: UnitRef | null;
+    destinationUnit: UnitRef | null;
+    reason?: string;
+}
+
+/** Traslados en lugar de eliminación (RN-10): conservan id, historial y propietario. */
 @Injectable()
 export class TransferService {
     constructor(
-        private readonly dataSource: DataSource,
-        private readonly drafts: DraftService,
-        private readonly organization: OrganizationProxy,
-        private readonly catalog: CatalogProxy,
-        private readonly audit: AuditEmitterService,
-        @InjectRepository(TransferORM) private readonly transfers: Repository<TransferORM>,
-        @InjectRepository(EquipmentORM) private readonly equipment: Repository<EquipmentORM>,
+        @Inject(TRANSFER_REPOSITORY) private readonly transferRepository: TransferRepository,
+        @Inject(INVENTORY_REPOSITORY) private readonly inventoryRepository: InventoryRepository,
+        @Inject(ORGANIZATION_DIRECTORY) private readonly organizationDirectory: OrganizationDirectory,
+        @Inject(AUDIT_LOG) private readonly auditLog: AuditLog,
+        private readonly draftService: DraftService,
+        private readonly catalogLookup: CatalogLookupService,
     ) {}
 
-    /** TRA-01: valida origen, destino distinto, código libre en destino y ausencia de traslado pendiente. */
-    async request(data: ITransferRequestData, user: AuthUser) {
-        const eq = await this.equipment.findOneBy({ id: data.equipmentId });
-        if (!eq) throw new RpcNotFoundException(InventoryErrors.EQUIPMENT_NOT_FOUND);
-        assertUnitAccess(user, eq.unitId);
-        if (eq.unitId === data.destinationUnitId) throw new RpcBadRequestException(InventoryErrors.TRANSFER_SAME_UNIT);
-        const [dest] = await this.organization.unitsByIds([data.destinationUnitId]);
-        if (!dest) throw new RpcNotFoundException('Unidad de destino no encontrada');
-        const reason = (await this.catalog.itemsByIds([data.reasonId]))[data.reasonId];
-        if (!reason || reason.catalogCode !== 'TRANSFER_REASON') throw new RpcBadRequestException('Motivo de traslado inválido');
+    // TRA-01: origen asignado, destino distinto y existente, motivo válido, código libre en destino y sin traslado pendiente
+    async request(data: CreateTransferDto, context: RequestContext): Promise<Transfer> {
+        try {
+            const equipment = await this.inventoryRepository.findEquipment(data.equipmentId);
+            if (!equipment) throw rpcError(ErrorMessage.EQUIPMENT_NOT_FOUND, LOCATION, 'request');
+            const actor = assertUnitAccess(context, equipment.unitId, LOCATION, 'request');
+            if (equipment.unitId === data.destinationUnitId) throw rpcError(ErrorMessage.TRANSFER_SAME_UNIT, LOCATION, 'request');
+            const units = await this.organizationDirectory.findUnitsByIds([data.destinationUnitId], context.requestId);
+            if (!units[data.destinationUnitId]) throw rpcError(ErrorMessage.DESTINATION_UNIT_NOT_FOUND, LOCATION, 'request');
+            const reason = (await this.catalogLookup.itemsByIds([data.reasonId], context.requestId))[data.reasonId];
+            if (reason?.catalogCode !== String(CatalogCode.TRANSFER_REASON))
+                throw rpcError(ErrorMessage.INVALID_TRANSFER_REASON, LOCATION, 'request');
+            if (await this.transferRepository.existsPending(equipment.id)) throw rpcError(ErrorMessage.TRANSFER_PENDING, LOCATION, 'request');
+            if (await this.inventoryRepository.existsEquipmentCode(data.destinationUnitId, equipment.code))
+                throw rpcError(ErrorMessage.TRANSFER_CODE_TAKEN, LOCATION, 'request');
 
-        if (await this.transfers.existsBy({ equipmentId: eq.id, status: TransferStatus.SOLICITADO }))
-            throw new RpcConflictException(InventoryErrors.TRANSFER_PENDING);
-        if (await this.equipment.existsBy({ unitId: data.destinationUnitId, code: eq.code }))
-            throw new RpcConflictException(InventoryErrors.TRANSFER_CODE_TAKEN);
-
-        const transfer = await this.transfers.save(
-            this.transfers.create({
-                equipmentId: eq.id,
-                equipmentCode: eq.code,
-                originUnitId: eq.unitId,
+            const transfer = await this.transferRepository.create({
+                equipmentId: equipment.id,
+                equipmentCode: equipment.code,
+                originUnitId: equipment.unitId,
                 destinationUnitId: data.destinationUnitId,
                 transferDate: data.transferDate,
                 reasonId: data.reasonId,
                 notes: data.notes?.trim() || null,
-                requestedBy: user.sub,
-                requestedByUsername: user.username,
-            }),
-        );
-        this.audit.record({
-            source: 'ms-inventory',
-            action: 'TRANSFER_REQUESTED',
-            entity: 'transfer',
-            entityId: transfer.id,
-            unitId: eq.unitId,
-            actorId: user.sub,
-            actorUsername: user.username,
-            after: transfer,
-        });
-        return transfer;
-    }
-
-    /** TRA-02: confirma recepción y actualiza ubicación de forma atómica. */
-    async receive(transferId: string, notes: string | undefined, user: AuthUser) {
-        return this.dataSource.transaction(async (em) => {
-            const t = await em.createQueryBuilder(TransferORM, 't').setLock('pessimistic_write').where('t.id = :transferId', { transferId }).getOne();
-            if (!t) throw new RpcNotFoundException(InventoryErrors.TRANSFER_NOT_FOUND);
-            assertUnitAccess(user, t.destinationUnitId);
-            if (t.status !== TransferStatus.SOLICITADO) throw new RpcConflictException(InventoryErrors.TRANSFER_NOT_PENDING);
-            if (await em.existsBy(EquipmentORM, { unitId: t.destinationUnitId, code: t.equipmentCode }))
-                throw new RpcConflictException(InventoryErrors.TRANSFER_CODE_TAKEN);
-
-            // Atributos vigentes del equipo en la unidad de origen (borrador o última aprobada)
-            const originInv = await this.drafts.getInventory(t.originUnitId, em);
-            const sourceVersionId = originInv.draftVersionId ?? originInv.currentVersionId;
-            const sourceRecord = sourceVersionId
-                ? await em.findOneBy(EquipmentRecordORM, { versionId: sourceVersionId, equipmentId: t.equipmentId })
-                : null;
-
-            // Origen: el equipo deja de figurar en su próximo inventario (no se borra la historia)
-            const originDraft = await this.drafts.openDraft(t.originUnitId, user, em);
-            await em.delete(EquipmentRecordORM, { versionId: originDraft.id, equipmentId: t.equipmentId });
-            await this.drafts.touch(em, originDraft);
-
-            // Destino: se incorpora al borrador conservando ID, propietario y características
-            const destDraft = await this.drafts.openDraft(t.destinationUnitId, user, em);
-            const eq = await em.findOneByOrFail(EquipmentORM, { id: t.equipmentId });
-            await em.update(EquipmentORM, eq.id, { unitId: t.destinationUnitId });
-            await em.insert(EquipmentRecordORM, {
-                versionId: destDraft.id,
-                equipmentId: eq.id,
-                context: eq.context,
-                attributes: sourceRecord?.attributes ?? { code: eq.code, ownerId: eq.ownerId },
-                updatedBy: user.sub,
+                requestedBy: actor.sub,
+                requestedByUsername: actor.username,
             });
-            await this.drafts.touch(em, destDraft);
-
-            Object.assign(t, {
-                status: TransferStatus.RECIBIDO,
-                receivedBy: user.sub,
-                receivedByUsername: user.username,
-                receivedAt: new Date(),
-                receptionNotes: notes?.trim() || null,
+            void this.auditLog.record(context.requestId, {
+                action: 'TRANSFER_REQUESTED',
+                entity: 'transfer',
+                entityId: transfer.id,
+                unitId: equipment.unitId,
+                actorId: actor.sub,
+                actorUsername: actor.username,
+                after: { ...transfer },
             });
-            await em.save(t);
-            this.audit.record({
-                source: 'ms-inventory',
-                action: 'TRANSFER_RECEIVED',
-                entity: 'equipment',
-                entityId: eq.id,
-                unitId: t.destinationUnitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                before: { unitId: t.originUnitId },
-                after: { unitId: t.destinationUnitId, transferId: t.id },
-            });
-            return t;
-        });
-    }
-
-    async cancel(transferId: string, user: AuthUser) {
-        const t = await this.transfers.findOneBy({ id: transferId });
-        if (!t) throw new RpcNotFoundException(InventoryErrors.TRANSFER_NOT_FOUND);
-        assertUnitAccess(user, t.originUnitId);
-        if (t.status !== TransferStatus.SOLICITADO) throw new RpcConflictException(InventoryErrors.TRANSFER_NOT_PENDING);
-        t.status = TransferStatus.CANCELADO;
-        await this.transfers.save(t);
-        this.audit.record({
-            source: 'ms-inventory',
-            action: 'TRANSFER_CANCELLED',
-            entity: 'transfer',
-            entityId: t.id,
-            unitId: t.originUnitId,
-            actorId: user.sub,
-            actorUsername: user.username,
-        });
-        return t;
-    }
-
-    async list(params: { status?: TransferStatus; direction?: 'in' | 'out'; equipmentId?: string; page?: number; size?: number }, user: AuthUser) {
-        const { page, size, skip, take } = pageParams(params.page, params.size);
-        const qb = this.transfers.createQueryBuilder('t');
-        const scope = scopedUnitIds(user);
-        if (scope !== null) {
-            if (!scope.length) return toPaginated([], 0, page, size);
-            const col =
-                params.direction === 'in'
-                    ? ['t.destination_unit_id']
-                    : params.direction === 'out'
-                      ? ['t.origin_unit_id']
-                      : ['t.origin_unit_id', 't.destination_unit_id'];
-            qb.andWhere(new Brackets((w) => col.forEach((c) => w.orWhere(`${c} IN (:...scope)`, { scope }))));
+            return transfer;
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'request');
         }
-        if (params.status) qb.andWhere('t.status = :status', { status: params.status });
-        if (params.equipmentId) qb.andWhere('t.equipment_id = :eid', { eid: params.equipmentId });
-        const [rows, total] = await qb.orderBy('t.createdAt', 'DESC').skip(skip).take(take).getManyAndCount();
-        const units = await this.organization.unitMap(rows.flatMap((r) => [r.originUnitId, r.destinationUnitId]));
-        const reasons = await this.catalog.itemsByIds(rows.map((r) => r.reasonId));
-        return toPaginated(
-            rows.map((r) => ({
-                ...r,
-                originUnit: units[r.originUnitId] ?? null,
-                destinationUnit: units[r.destinationUnitId] ?? null,
-                reason: reasons[r.reasonId]?.name,
-            })),
-            total,
-            page,
-            size,
-        );
     }
 
-    /** Búsqueda de equipo por código para solicitar traslado (TRA-01). */
-    async searchEquipment(params: { unitId: string; code: string }, user: AuthUser) {
-        assertUnitAccess(user, params.unitId);
-        return this.equipment
-            .createQueryBuilder('e')
-            .where('e.unit_id = :unitId', { unitId: params.unitId })
-            .andWhere('e.code ILIKE :code', { code: `%${params.code ?? ''}%` })
-            .orderBy('e.code')
-            .take(20)
-            .getMany();
+    // TRA-02: confirma la recepción y mueve el equipo de forma atómica
+    async receive(data: CreateTransferReceiptDto, context: RequestContext): Promise<Transfer> {
+        try {
+            return await this.inventoryRepository.transaction(async (transaction) => {
+                const transfer = await transaction.lockTransfer(data.transferId);
+                if (!transfer) throw rpcError(ErrorMessage.TRANSFER_NOT_FOUND, LOCATION, 'receive');
+                const actor = assertUnitAccess(context, transfer.destinationUnitId, LOCATION, 'receive');
+                if (transfer.status !== TransferStatus.SOLICITADO) throw rpcError(ErrorMessage.TRANSFER_NOT_PENDING, LOCATION, 'receive');
+                if (await transaction.existsEquipmentCode(transfer.destinationUnitId, transfer.equipmentCode))
+                    throw rpcError(ErrorMessage.TRANSFER_CODE_TAKEN, LOCATION, 'receive');
+
+                // Atributos vigentes del equipo en la unidad de origen (borrador o última aprobada)
+                const origin = await transaction.findOrCreateInventory(transfer.originUnitId);
+                const sourceVersionId = origin.draftVersionId ?? origin.currentVersionId;
+                const sourceRecord = sourceVersionId ? await transaction.findRecordOfEquipment(sourceVersionId, transfer.equipmentId) : null;
+
+                // Origen: el equipo deja de figurar en su próximo inventario; la historia no se borra
+                const originDraft = await this.draftService.open(transaction, transfer.originUnitId, actor, context.requestId);
+                await transaction.deleteRecordOfEquipment(originDraft.id, transfer.equipmentId);
+                await this.draftService.touch(transaction, originDraft);
+
+                // Destino: se incorpora al borrador conservando id, propietario y características
+                const destinationDraft = await this.draftService.open(transaction, transfer.destinationUnitId, actor, context.requestId);
+                const equipment = await transaction.findEquipment(transfer.equipmentId);
+                await transaction.updateEquipment(equipment.id, { unitId: transfer.destinationUnitId });
+                await transaction.createRecord({
+                    versionId: destinationDraft.id,
+                    equipmentId: equipment.id,
+                    context: equipment.context,
+                    attributes: sourceRecord?.attributes ?? { code: equipment.code, ownerId: equipment.ownerId },
+                    updatedBy: actor.sub,
+                });
+                await this.draftService.touch(transaction, destinationDraft);
+
+                const received = await transaction.receiveTransfer(transfer.id, {
+                    by: actor.sub,
+                    username: actor.username,
+                    notes: data.notes?.trim() || null,
+                });
+                void this.auditLog.record(context.requestId, {
+                    action: 'TRANSFER_RECEIVED',
+                    entity: 'equipment',
+                    entityId: equipment.id,
+                    unitId: transfer.destinationUnitId,
+                    actorId: actor.sub,
+                    actorUsername: actor.username,
+                    before: { unitId: transfer.originUnitId },
+                    after: { unitId: transfer.destinationUnitId, transferId: transfer.id },
+                });
+                return received;
+            });
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'receive');
+        }
+    }
+
+    async cancel(transferId: string, context: RequestContext): Promise<Transfer> {
+        try {
+            const transfer = await this.transferRepository.findById(transferId);
+            if (!transfer) throw rpcError(ErrorMessage.TRANSFER_NOT_FOUND, LOCATION, 'cancel');
+            const actor = assertUnitAccess(context, transfer.originUnitId, LOCATION, 'cancel');
+            if (transfer.status !== TransferStatus.SOLICITADO) throw rpcError(ErrorMessage.TRANSFER_NOT_PENDING, LOCATION, 'cancel');
+            const cancelled = await this.transferRepository.cancel(transfer.id);
+            void this.auditLog.record(context.requestId, {
+                action: 'TRANSFER_CANCELLED',
+                entity: 'transfer',
+                entityId: transfer.id,
+                unitId: transfer.originUnitId,
+                actorId: actor.sub,
+                actorUsername: actor.username,
+            });
+            return cancelled;
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'cancel');
+        }
+    }
+
+    async list(query: ListTransfersDto, context: RequestContext): Promise<Page<TransferView>> {
+        try {
+            const pagination = { page: query.page, size: query.size };
+            const unitScope = unitScopeOf(context);
+            if (unitScope !== null && !unitScope.length) return toPage([], 0, pagination);
+            const [transfers, total] = await this.transferRepository.findPage(
+                { status: query.status, direction: query.direction, equipmentId: query.equipmentId, unitScope },
+                pagination,
+            );
+            const [units, reasons] = await Promise.all([
+                this.organizationDirectory.findUnitsByIds(
+                    transfers.flatMap((transfer) => [transfer.originUnitId, transfer.destinationUnitId]),
+                    context.requestId,
+                ),
+                this.catalogLookup.itemsByIds(
+                    transfers.map((transfer) => transfer.reasonId),
+                    context.requestId,
+                ),
+            ]);
+            return toPage(
+                transfers.map((transfer) => ({
+                    ...transfer,
+                    originUnit: units[transfer.originUnitId] ?? null,
+                    destinationUnit: units[transfer.destinationUnitId] ?? null,
+                    reason: reasons[transfer.reasonId]?.name,
+                })),
+                total,
+                pagination,
+            );
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'list');
+        }
+    }
+
+    // TRA-01: búsqueda de equipos por código para solicitar un traslado
+    async searchEquipment(query: SearchEquipmentDto, context: RequestContext): Promise<Equipment[]> {
+        try {
+            assertUnitAccess(context, query.unitId, LOCATION, 'searchEquipment');
+            return await this.inventoryRepository.searchEquipment(query.unitId, query.code, EQUIPMENT_SEARCH_LIMIT);
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'searchEquipment');
+        }
     }
 }

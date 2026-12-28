@@ -1,13 +1,11 @@
 import { Module } from '@nestjs/common';
-
-import { InfrastructureModule } from '../infrastructure/infrastructure.module';
 import { CatalogController } from './controllers/catalog.controller';
+import { CatalogRequestService } from './services/catalog-request.service';
 import { CatalogSeedService } from './services/catalog-seed.service';
 import { CatalogService } from './services/catalog.service';
 
 @Module({
-    imports: [InfrastructureModule],
     controllers: [CatalogController],
-    providers: [CatalogService, CatalogSeedService],
+    providers: [CatalogService, CatalogRequestService, CatalogSeedService],
 })
 export class ApplicationModule {}

@@ -60,22 +60,26 @@ export interface QaSession {
     profileIds: Record<string, string>;
 }
 
+// Sobre de los mensajes TCP de los microservicios: { requestId, body, user }
+const bootstrapRequestId = (): string => `qa-bootstrap-${randomUUID()}`;
+
 export async function ensureUsers(): Promise<QaSession> {
     const users = load();
-    const profiles: any[] = await sendTcp(config.securityHost, config.securityPort, 'SEC_PROFILES_LIST', { data: {}, user: BOOTSTRAP_ACTOR });
+    const profiles: any[] = await sendTcp(config.securityHost, config.securityPort, 'LIST_PROFILES', { requestId: bootstrapRequestId(), body: {}, user: BOOTSTRAP_ACTOR });
     const profileIds = Object.fromEntries(profiles.map((p) => [p.code, p.id]));
 
     // 1) Administrador de QA: directamente en ms-security (no hay otro administrador con credenciales conocidas).
     const admin = users.admin;
     if (!admin.ready) {
         const temporary = strongPassword();
-        const page: any = await sendTcp(config.securityHost, config.securityPort, 'SEC_USERS_PAGINATED', { data: { page: 1, size: 10, search: admin.username }, user: BOOTSTRAP_ACTOR });
+        const page: any = await sendTcp(config.securityHost, config.securityPort, 'LIST_USERS', { requestId: bootstrapRequestId(), body: { page: 1, size: 10, search: admin.username }, user: BOOTSTRAP_ACTOR });
         const existing = (page?.items ?? []).find((x: any) => x.username === admin.username);
         if (existing) {
-            await sendTcp(config.securityHost, config.securityPort, 'SEC_USER_UPDATE', { data: { id: existing.id, changes: { password: temporary, active: true } }, user: BOOTSTRAP_ACTOR });
+            await sendTcp(config.securityHost, config.securityPort, 'UPDATE_USER', { requestId: bootstrapRequestId(), body: { id: existing.id, password: temporary, active: true }, user: BOOTSTRAP_ACTOR });
         } else {
-            await sendTcp(config.securityHost, config.securityPort, 'SEC_USER_CREATE', {
-                data: { username: admin.username, fullName: admin.fullName, email: admin.email, profileId: profileIds.ADMIN, active: true, password: temporary },
+            await sendTcp(config.securityHost, config.securityPort, 'CREATE_USER', {
+                requestId: bootstrapRequestId(),
+                body: { username: admin.username, fullName: admin.fullName, email: admin.email, profileId: profileIds.ADMIN, active: true, password: temporary },
                 user: BOOTSTRAP_ACTOR,
             });
         }

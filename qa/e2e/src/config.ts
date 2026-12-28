@@ -4,8 +4,8 @@ import { fileURLToPath } from 'node:url';
 const env = (key: string, fallback: string) => process.env[key] ?? fallback;
 
 export const config = {
-    apiUrl: env('QA_API_URL', 'http://localhost:3000/sgit/api'),
-    keycloakUrl: env('QA_KEYCLOAK_URL', 'http://localhost:8180'),
+    apiUrl: env('QA_API_URL', 'http://localhost:4000/sgit/api/v1'),
+    keycloakUrl: env('QA_KEYCLOAK_URL', 'http://localhost:4000/auth'),
     realm: env('QA_KEYCLOAK_REALM', 'sgit'),
     clientId: env('QA_KEYCLOAK_CLIENT_ID', 'sgit-web'),
     frontendUrl: env('QA_FRONTEND_URL', 'http://localhost:4000'),

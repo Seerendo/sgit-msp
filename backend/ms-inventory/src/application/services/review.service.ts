@@ -1,132 +1,132 @@
-import { Injectable } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Repository } from 'typeorm';
+import { Inject, Injectable } from '@nestjs/common';
+import { InventoryVersionStatus } from '../../domain/constants/inventory-status';
+import { AUDIT_LOG } from '../../domain/interfaces/audit-log.interface';
+import type { AuditLog } from '../../domain/interfaces/audit-log.interface';
+import type { UnitRef } from '../../domain/interfaces/catalog-item.interface';
+import { ORGANIZATION_DIRECTORY } from '../../domain/interfaces/directory.interface';
+import type { OrganizationDirectory } from '../../domain/interfaces/directory.interface';
+import type { Page } from '../../domain/interfaces/inventory.interface';
+import { INVENTORY_REPOSITORY } from '../../domain/interfaces/inventory.repository.interface';
+import type { InventoryRepository, InventoryTransaction } from '../../domain/interfaces/inventory.repository.interface';
+import { toPage } from '../../domain/services/pages';
+import type { InventoryVersion } from '../../domain/interfaces/inventory.interface';
+import { ErrorMessage } from 'lib/errors/error-message.enum';
+import { rpcError, toRpcException } from 'lib/errors/rpc-error.helper';
+import type { CreateReviewReturnDto, ListPendingReviewsDto } from '../dtos/operations.dto';
+import type { RequestContext } from '../interfaces/request-context.interface';
+import { toVersionView } from '../mappers/version-view.mapper';
+import type { VersionView } from '../mappers/version-view.mapper';
+import { assertUnitAccess, unitScopeOf } from './access';
 
-import { AuditEmitterService } from 'lib/modules/audit';
-import { assertUnitAccess, AuthUser, InventoryVersionStatus, pageParams, scopedUnitIds, toPaginated } from 'lib/shared';
-import { RpcBadRequestException, RpcConflictException, RpcForbiddenException } from 'lib/shared/errors';
+const LOCATION = 'ReviewService';
 
-import { IReviewReturnData } from '../../domain/interfaces/inventory.interface';
-import { InventoryORM, InventoryVersionORM, ReviewObservationORM } from '../../infrastructure/dbal/entities';
-import { InventoryErrors } from '../../infrastructure/errors/error-message.enum';
-import { OrganizationProxy } from '../../infrastructure/proxies/organization.proxy';
-import { InventoryService } from './inventory.service';
-
-/** REV-01 / REV-02 (RN-02, RN-03, RN-04). */
+/** Revisión de inventarios: REV-01 / REV-02 (RN-02, RN-03, RN-04). */
 @Injectable()
 export class ReviewService {
     constructor(
-        private readonly dataSource: DataSource,
-        private readonly inventoryService: InventoryService,
-        private readonly organization: OrganizationProxy,
-        private readonly audit: AuditEmitterService,
-        @InjectRepository(InventoryVersionORM) private readonly versions: Repository<InventoryVersionORM>,
+        @Inject(INVENTORY_REPOSITORY) private readonly inventoryRepository: InventoryRepository,
+        @Inject(ORGANIZATION_DIRECTORY) private readonly organizationDirectory: OrganizationDirectory,
+        @Inject(AUDIT_LOG) private readonly auditLog: AuditLog,
     ) {}
 
-    async pending(params: { page?: number; size?: number; unitId?: string }, user: AuthUser) {
-        const { page, size, skip, take } = pageParams(params.page, params.size);
-        const scope = scopedUnitIds(user);
-        if (scope !== null && !scope.length) return toPaginated([], 0, page, size);
-        const where: any = { status: InventoryVersionStatus.PENDIENTE_REVISION };
-        if (params.unitId) where.unitId = params.unitId;
-        else if (scope) where.unitId = In(scope);
-        if (params.unitId) assertUnitAccess(user, params.unitId);
-
-        const [rows, total] = await this.versions.findAndCount({ where, order: { submittedAt: 'ASC' }, skip, take });
-        const units = await this.organization.unitMap(rows.map((r) => r.unitId));
-        return toPaginated(
-            rows.map((v) => ({ ...this.inventoryService.versionView(v), unit: units[v.unitId] ?? null })),
-            total,
-            page,
-            size,
-        );
-    }
-
-    /** Aprueba la versión completa en una transacción y conserva la anterior (RN-04). */
-    async approve(versionId: string, user: AuthUser) {
-        return this.dataSource.transaction(async (em) => {
-            const version = await em
-                .createQueryBuilder(InventoryVersionORM, 'v')
-                .setLock('pessimistic_write')
-                .where('v.id = :versionId', { versionId })
-                .getOne();
-            if (!version) throw new RpcBadRequestException(InventoryErrors.VERSION_NOT_FOUND);
-            assertUnitAccess(user, version.unitId);
-            if (version.status !== InventoryVersionStatus.PENDIENTE_REVISION) throw new RpcConflictException(InventoryErrors.NOT_PENDING);
-            if (version.submittedBy === user.sub || version.createdBy === user.sub) throw new RpcForbiddenException(InventoryErrors.SELF_APPROVAL);
-
-            const inventory = await em.findOneByOrFail(InventoryORM, { id: version.inventoryId });
-            if (inventory.currentVersionId)
-                await em.update(InventoryVersionORM, inventory.currentVersionId, { status: InventoryVersionStatus.HISTORICO });
-            await em.update(InventoryVersionORM, version.id, {
-                status: InventoryVersionStatus.APROBADO,
-                reviewedAt: new Date(),
-                reviewedBy: user.sub,
-                reviewedByUsername: user.username,
-            });
-            await em.update(InventoryORM, inventory.id, { currentVersionId: version.id, draftVersionId: null });
-            this.audit.record({
-                source: 'ms-inventory',
-                action: 'INVENTORY_APPROVED',
-                entity: 'inventory_version',
-                entityId: version.id,
-                unitId: version.unitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                before: { currentVersionId: inventory.currentVersionId },
-                after: { currentVersionId: version.id, number: version.number },
-            });
-            return this.inventoryService.versionView(await em.findOneByOrFail(InventoryVersionORM, { id: version.id }));
-        });
-    }
-
-    /** Devuelve con observaciones obligatorias; habilita corrección y reenvío. */
-    async return({ versionId, observations }: IReviewReturnData, user: AuthUser) {
-        const clean = (observations ?? []).filter((o) => o.observation?.trim());
-        if (!clean.length) throw new RpcBadRequestException('Debe registrar al menos una observación');
-        return this.dataSource.transaction(async (em) => {
-            const version = await em
-                .createQueryBuilder(InventoryVersionORM, 'v')
-                .setLock('pessimistic_write')
-                .where('v.id = :versionId', { versionId })
-                .getOne();
-            if (!version) throw new RpcBadRequestException(InventoryErrors.VERSION_NOT_FOUND);
-            assertUnitAccess(user, version.unitId);
-            if (version.status !== InventoryVersionStatus.PENDIENTE_REVISION) throw new RpcConflictException(InventoryErrors.NOT_PENDING);
-
-            await em.insert(
-                ReviewObservationORM,
-                clean.map((o) => ({
-                    versionId,
-                    context: o.context ?? null,
-                    observation: o.observation.trim(),
-                    actorId: user.sub,
-                    actorUsername: user.username,
-                })),
+    async pending(query: ListPendingReviewsDto, context: RequestContext): Promise<Page<VersionView & { unit: UnitRef | null }>> {
+        try {
+            const pagination = { page: query.page, size: query.size };
+            if (query.unitId) assertUnitAccess(context, query.unitId, LOCATION, 'pending');
+            const unitIds = query.unitId ? [query.unitId] : unitScopeOf(context);
+            if (unitIds !== null && !unitIds.length) return toPage([], 0, pagination);
+            const [versions, total] = await this.inventoryRepository.findPendingReviews(unitIds, pagination);
+            const units = await this.organizationDirectory.findUnitsByIds(
+                versions.map((version) => version.unitId),
+                context.requestId,
             );
-            await em
-                .createQueryBuilder()
-                .update(InventoryVersionORM)
-                .set({
-                    status: InventoryVersionStatus.OBSERVADO,
-                    reviewedAt: new Date(),
-                    reviewedBy: user.sub,
-                    reviewedByUsername: user.username,
-                    rowVersion: () => 'row_version + 1',
-                })
-                .where('id = :versionId', { versionId })
-                .execute();
-            this.audit.record({
-                source: 'ms-inventory',
-                action: 'INVENTORY_RETURNED',
-                entity: 'inventory_version',
-                entityId: versionId,
-                unitId: version.unitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                after: { observations: clean },
+            return toPage(
+                versions.map((version) => ({ ...toVersionView(version), unit: units[version.unitId] ?? null })),
+                total,
+                pagination,
+            );
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'pending');
+        }
+    }
+
+    // Aprueba la versión completa en una transacción; la anterior se conserva como histórica (RN-04)
+    async approve(versionId: string, context: RequestContext): Promise<VersionView> {
+        try {
+            return await this.inventoryRepository.transaction(async (transaction) => {
+                const version = await this.lockPending(transaction, versionId, context, 'approve');
+                const actor = assertUnitAccess(context, version.unitId, LOCATION, 'approve');
+                if (version.submittedBy === actor.sub || version.createdBy === actor.sub)
+                    throw rpcError(ErrorMessage.SELF_APPROVAL, LOCATION, 'approve');
+
+                const inventory = await transaction.lockInventory(version.inventoryId);
+                if (inventory.currentVersionId)
+                    await transaction.updateVersion(inventory.currentVersionId, { status: InventoryVersionStatus.HISTORICO });
+                await transaction.updateVersion(version.id, {
+                    status: InventoryVersionStatus.APROBADO,
+                    reviewed: { by: actor.sub, username: actor.username },
+                });
+                await transaction.updateInventory(inventory.id, { currentVersionId: version.id, draftVersionId: null });
+                void this.auditLog.record(context.requestId, {
+                    action: 'INVENTORY_APPROVED',
+                    entity: 'inventory_version',
+                    entityId: version.id,
+                    unitId: version.unitId,
+                    actorId: actor.sub,
+                    actorUsername: actor.username,
+                    before: { currentVersionId: inventory.currentVersionId },
+                    after: { currentVersionId: version.id, number: version.number },
+                });
+                return toVersionView(await transaction.getVersion(version.id));
             });
-            return this.inventoryService.versionView(await em.findOneByOrFail(InventoryVersionORM, { id: versionId }));
-        });
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'approve');
+        }
+    }
+
+    // Devuelve con observaciones obligatorias; habilita la corrección y el reenvío
+    async return(data: CreateReviewReturnDto, context: RequestContext): Promise<VersionView> {
+        try {
+            const observations = data.observations.filter((item) => item.observation.trim());
+            if (!observations.length) throw rpcError(ErrorMessage.REVIEW_OBSERVATION_REQUIRED, LOCATION, 'return');
+            return await this.inventoryRepository.transaction(async (transaction) => {
+                const version = await this.lockPending(transaction, data.versionId, context, 'return');
+                const actor = assertUnitAccess(context, version.unitId, LOCATION, 'return');
+                await transaction.createObservations(
+                    observations.map((item) => ({
+                        versionId: version.id,
+                        context: item.context ?? null,
+                        observation: item.observation.trim(),
+                        actorId: actor.sub,
+                        actorUsername: actor.username,
+                    })),
+                );
+                await transaction.updateVersion(version.id, {
+                    status: InventoryVersionStatus.OBSERVADO,
+                    reviewed: { by: actor.sub, username: actor.username },
+                });
+                void this.auditLog.record(context.requestId, {
+                    action: 'INVENTORY_RETURNED',
+                    entity: 'inventory_version',
+                    entityId: version.id,
+                    unitId: version.unitId,
+                    actorId: actor.sub,
+                    actorUsername: actor.username,
+                    after: { observations },
+                });
+                return toVersionView(await transaction.getVersion(version.id));
+            });
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'return');
+        }
+    }
+
+    // Versión bloqueada, de una unidad asignada y pendiente de revisión
+    private async lockPending(transaction: InventoryTransaction, versionId: string, context: RequestContext, fn: string): Promise<InventoryVersion> {
+        const version = await transaction.lockVersion(versionId);
+        if (!version) throw rpcError(ErrorMessage.VERSION_NOT_FOUND, LOCATION, fn);
+        assertUnitAccess(context, version.unitId, LOCATION, fn);
+        if (version.status !== InventoryVersionStatus.PENDIENTE_REVISION) throw rpcError(ErrorMessage.NOT_PENDING, LOCATION, fn);
+        return version;
     }
 }

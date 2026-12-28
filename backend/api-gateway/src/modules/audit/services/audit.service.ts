@@ -1,7 +1,6 @@
 import { Injectable } from '@nestjs/common';
 
-import { AuditPattern } from 'lib/modules/proxy';
-import { AuthUser } from 'lib/shared';
+import type { RequestContext } from 'lib/context/request-context';
 
 import { MsClientService } from '../../common/services/ms-client.service';
 import { AuditQueryDto } from '../dto/audit.dto';
@@ -10,10 +9,10 @@ import { AuditQueryDto } from '../dto/audit.dto';
 export class AuditService {
     constructor(private readonly ms: MsClientService) {}
 
-    search(query: AuditQueryDto, user: AuthUser) {
-        return this.ms.send(this.ms.audit, AuditPattern.AUD_SEARCH, query, user);
+    search(query: AuditQueryDto, requestContext: RequestContext) {
+        return this.ms.send('AUDIT', 'SEARCH_AUDIT_EVENTS', query, requestContext);
     }
-    actions(user: AuthUser) {
-        return this.ms.send(this.ms.audit, AuditPattern.AUD_ACTIONS, {}, user);
+    actions(requestContext: RequestContext) {
+        return this.ms.send('AUDIT', 'LIST_AUDIT_ACTIONS', {}, requestContext);
     }
 }

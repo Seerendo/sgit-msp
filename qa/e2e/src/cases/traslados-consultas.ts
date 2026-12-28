@@ -183,8 +183,11 @@ export async function consultas(c: Ctx) {
     await run('SEC-04', 'Criterios de seguridad (§04)', async (t) => {
         const cors = await fetch(`${config.apiUrl}/health`, { method: 'OPTIONS', headers: { origin: 'http://evil.test', 'access-control-request-method': 'GET' } });
         t.expect(cors.headers.get('access-control-allow-origin') !== 'http://evil.test' && cors.headers.get('access-control-allow-origin') !== '*', 'CORS restringido al frontend');
+        // Con la entrada única (proxy) el frontend comparte origen con la API y no necesita CORS;
+        // en desarrollo, con cada pieza en su puerto, APP_CORS debe permitir el frontend.
+        const sameOrigin = new URL(config.apiUrl).origin === new URL(config.frontendUrl).origin;
         const okCors = await fetch(`${config.apiUrl}/health`, { method: 'OPTIONS', headers: { origin: config.frontendUrl, 'access-control-request-method': 'GET' } });
-        t.expect(okCors.headers.get('access-control-allow-origin') === config.frontendUrl, 'CORS permite el frontend');
+        t.expect(sameOrigin || okCors.headers.get('access-control-allow-origin') === config.frontendUrl, sameOrigin ? 'frontend y API en el mismo origen (sin CORS)' : 'CORS permite el frontend');
         const health = await fetch(`${config.apiUrl}/health`);
         const h = Object.fromEntries(health.headers);
         t.expect(!h['x-powered-by'], 'no expone x-powered-by', h);

@@ -26,7 +26,7 @@ services:
       - '127.0.0.1:${DB_HOST_PORT:-54321}:5432'
     environment:
       POSTGRES_USER: ${DB_USER:-sgit}
-      POSTGRES_PASSWORD: ${DB_PASS:-sgit}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-sgit}
       POSTGRES_DB: ${DB_NAME:-sgit}
       TZ: ${TZ:-America/Guayaquil}
     volumes:
@@ -51,7 +51,7 @@ services:
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://db:5432/keycloak
       KC_DB_USERNAME: ${DB_USER:-sgit}
-      KC_DB_PASSWORD: ${DB_PASS:-sgit}
+      KC_DB_PASSWORD: ${DB_PASSWORD:-sgit}
       # Sin dirección fija: Keycloak usa la misma con la que entra cada navegador (la informa el proxy)
       KC_HOSTNAME_STRICT: 'false'
       KC_HTTP_ENABLED: 'true'

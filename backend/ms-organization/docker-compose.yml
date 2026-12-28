@@ -18,10 +18,8 @@ services:
       DB_HOST: db
       DB_PORT: 5432
       DB_USER: ${DB_USER:-sgit}
-      DB_PASS: ${DB_PASS:-sgit}
+      DB_PASSWORD: ${DB_PASSWORD:-sgit}
       DB_NAME: ${DB_NAME:-sgit}
-      DB_SYNCHRONIZE: ${DB_SYNCHRONIZE:-true}
-      DB_LOGGING: ${DB_LOGGING:-false}
       SEED_DEMO_DATA: ${SEED_DEMO_DATA:-false}
     ports:
       # Puerto TCP sin autenticación: solo accesible desde el propio servidor

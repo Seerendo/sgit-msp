@@ -1,7 +1,7 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import { ArrayUnique, IsArray, IsBoolean, IsEmail, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
 
-import { PaginationDto } from 'lib/shared';
+import { PaginationDto } from 'lib/shared/dtos/pagination.dto';
 
 export class UserQueryDto extends PaginationDto {}
 

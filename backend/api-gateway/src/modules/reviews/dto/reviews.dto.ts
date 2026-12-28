@@ -2,7 +2,8 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { ArrayMinSize, IsArray, IsEnum, IsNotEmpty, IsOptional, IsString, IsUUID, MaxLength, ValidateNested } from 'class-validator';
 
-import { InventoryContext, PaginationDto } from 'lib/shared';
+import { InventoryContext } from 'lib/shared/constants/inventory-contexts';
+import { PaginationDto } from 'lib/shared/dtos/pagination.dto';
 
 export class PendingQueryDto extends PaginationDto {
     @ApiPropertyOptional()

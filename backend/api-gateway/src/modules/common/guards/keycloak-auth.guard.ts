@@ -1,7 +1,9 @@
 import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import type { FastifyRequest } from 'fastify';
+import type { AuthUser } from 'lib/shared/interfaces/auth-user.interface';
 
-import { IS_PUBLIC_KEY } from 'lib/shared';
+import { IS_PUBLIC_KEY } from 'lib/shared/decorators/public.decorator';
 
 import { IdentityService } from '../services/identity.service';
 
@@ -17,10 +19,10 @@ export class KeycloakAuthGuard implements CanActivate {
         const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [context.getHandler(), context.getClass()]);
         if (isPublic) return true;
 
-        const request = context.switchToHttp().getRequest();
-        const [type, token] = (request.headers?.authorization ?? '').split(' ');
+        const request = context.switchToHttp().getRequest<FastifyRequest & { user?: AuthUser }>();
+        const [type, token] = (request.headers.authorization ?? '').split(' ');
         if (type !== 'Bearer' || !token) throw new UnauthorizedException('Sesión no válida o expirada');
-        request.user = await this.identity.authenticate(token);
+        request.user = await this.identity.authenticate(token, request.id);
         return true;
     }
 }

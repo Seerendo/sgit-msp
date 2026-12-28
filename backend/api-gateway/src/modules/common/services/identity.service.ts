@@ -2,8 +2,7 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createRemoteJWKSet, JWTPayload, jwtVerify } from 'jose';
 
-import { SecurityPattern } from 'lib/modules/proxy';
-import { AuthUser } from 'lib/shared';
+import type { AuthUser } from 'lib/shared/interfaces/auth-user.interface';
 
 import { MsClientService } from './ms-client.service';
 
@@ -34,15 +33,15 @@ export class IdentityService {
         private readonly ms: MsClientService,
     ) {
         this.issuer = config.get<string>('KEYCLOAK_ISSUER') || undefined;
-        this.audience = config.get<string>('KEYCLOAK_AUDIENCE') || 'sgit-api';
-        this.ttlMs = parseInt(config.get<string>('IDENTITY_CACHE_SECONDS') || '30', 10) * 1000;
-        const realm = config.get<string>('KEYCLOAK_REALM') || 'sgit';
+        this.audience = config.get<string>('KEYCLOAK_AUDIENCE', 'sgit-api');
+        this.ttlMs = parseInt(config.get<string>('IDENTITY_CACHE_SECONDS', '30'), 10) * 1000;
+        const realm = config.get<string>('KEYCLOAK_REALM', 'sgit');
         this.realmPath = `/realms/${realm}`;
         // Las claves se obtienen por la URL interna: solo nuestro Keycloak puede firmar un token válido.
-        this.jwks = createRemoteJWKSet(new URL(`${config.get<string>('KEYCLOAK_URL')}/realms/${realm}/protocol/openid-connect/certs`));
+        this.jwks = createRemoteJWKSet(new URL(`${config.getOrThrow<string>('KEYCLOAK_URL')}/realms/${realm}/protocol/openid-connect/certs`));
     }
 
-    async authenticate(token: string): Promise<AuthUser> {
+    async authenticate(token: string, requestId: string): Promise<AuthUser> {
         let claims: KeycloakClaims;
         try {
             ({ payload: claims } = await jwtVerify<KeycloakClaims>(token, this.jwks, { issuer: this.issuer, audience: this.audience }));
@@ -51,18 +50,20 @@ export class IdentityService {
         } catch {
             throw new UnauthorizedException('Sesión no válida o expirada');
         }
-        const cached = this.cache.get(claims.sub);
+        const { sub } = claims;
+        if (!sub) throw new UnauthorizedException('Sesión no válida o expirada');
+        const cached = this.cache.get(sub);
         if (cached && cached.expiresAt > Date.now()) return cached.user;
 
         // Un usuario no registrado o inactivo en SGIT recibe 403 (ms-security).
-        const user = await this.ms.send<AuthUser>(this.ms.security, SecurityPattern.SEC_RESOLVE_IDENTITY, {
-            sub: claims.sub,
-            username: claims.preferred_username,
-            email: claims.email,
-            fullName: claims.name,
-        });
+        const user = await this.ms.send<AuthUser>(
+            'SECURITY',
+            'GET_AUTH_USER',
+            { sub, username: claims.preferred_username, email: claims.email, fullName: claims.name },
+            { requestId },
+        );
         if (this.cache.size >= MAX_CACHE_ENTRIES) this.cache.clear();
-        this.cache.set(claims.sub, { user, expiresAt: Date.now() + this.ttlMs });
+        this.cache.set(sub, { user, expiresAt: Date.now() + this.ttlMs });
         return user;
     }
 

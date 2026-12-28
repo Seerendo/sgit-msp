@@ -2,7 +2,9 @@ import { ApiProperty, ApiPropertyOptional, OmitType, PartialType } from '@nestjs
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 
-import { InventoryContext, PaginationDto, UnitType } from 'lib/shared';
+import { InventoryContext } from 'lib/shared/constants/inventory-contexts';
+import { UnitType } from 'lib/shared/constants/organization.enums';
+import { PaginationDto } from 'lib/shared/dtos/pagination.dto';
 
 export class UnitQueryDto extends PaginationDto {
     @ApiPropertyOptional({ enum: UnitType })

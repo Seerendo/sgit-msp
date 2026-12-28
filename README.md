@@ -45,8 +45,8 @@ El navegador usa un solo puerto (`FRONTEND_PORT`):
 | Dirección | A dónde va |
 |---|---|
 | `http://SERVIDOR:4000/` | Frontend |
-| `http://SERVIDOR:4000/sgit/api` | API |
-| `http://SERVIDOR:4000/docs` | Documentación de la API (Swagger) |
+| `http://SERVIDOR:4000/sgit/api/v1` | API (versión 1) |
+| `http://SERVIDOR:4000/docs` | Documentación de la API (Scalar) |
 | `http://SERVIDOR:4000/auth` | Keycloak: inicio de sesión y consola de administración |
 
 "Solo el servidor" significa publicado en `127.0.0.1`. Los puertos TCP de los microservicios no piden autenticación:
@@ -76,7 +76,7 @@ dominio, con HTTP o HTTPS.
 | Variable | Qué poner |
 |---|---|
 | `FRONTEND_PORT` | El puerto con el que se entra al sistema, si no es el 4000 |
-| `DB_PASS` | Contraseña propia para PostgreSQL |
+| `DB_PASSWORD` | Contraseña propia para PostgreSQL |
 | `KEYCLOAK_ADMIN_PASSWORD` | Contraseña propia para la consola de Keycloak |
 | `KEYCLOAK_ADMIN_CLIENT_SECRET` | Un valor aleatorio: `openssl rand -hex 32` |
 | `SEED_ADMIN_PASSWORD` | Contraseña temporal del primer administrador (10+ caracteres con mayúscula, minúscula, número y símbolo) |
@@ -108,7 +108,7 @@ la primera vez; mientras tanto, `ms-security` registra avisos de "Keycloak no di
 | Qué | Dirección |
 |---|---|
 | Sistema | `http://SERVIDOR:4000` |
-| Documentación de la API (Swagger) | `http://SERVIDOR:4000/docs` |
+| Documentación de la API (Scalar) | `http://SERVIDOR:4000/docs` |
 | Consola de Keycloak | `http://SERVIDOR:4000/auth`, con `KEYCLOAK_ADMIN_USER` y `KEYCLOAK_ADMIN_PASSWORD` |
 
 ### Actualizar desde una versión anterior
@@ -184,7 +184,7 @@ contraseñas que se cambien deben ser iguales en cada carpeta donde aparecen:
 
 | Variable | Dónde se repite |
 |---|---|
-| `DB_USER`, `DB_PASS`, `DB_NAME` | `backend/.env` y los 5 microservicios |
+| `DB_USER`, `DB_PASSWORD`, `DB_NAME` | `backend/.env` y los 5 microservicios |
 | `KEYCLOAK_ADMIN_CLIENT_SECRET` | `backend/.env` y `ms-security/.env` |
 | `SEED_ADMIN_*` | `backend/.env` y `ms-security/.env` |
 
@@ -197,12 +197,13 @@ Cada `.env.example` explica todas sus variables. Resumen de cuándo surte efecto
 | Variables | Cómo aplicar el cambio |
 |---|---|
 | `FRONTEND_PORT` | `docker compose up -d` (no hace falta recompilar) |
-| `IDENTITY_CACHE_SECONDS`, `DB_LOGGING`, `SEED_DEMO_DATA`, puertos internos | `docker compose up -d` |
+| `IDENTITY_CACHE_SECONDS`, `RATE_LIMIT_MAX`, `MS_INVENTORY_TIMEOUT_MS`, `SEED_DEMO_DATA`, puertos internos | `docker compose up -d` |
 | `KEYCLOAK_ADMIN_CLIENT_SECRET` | `docker compose up -d` (se actualiza también en Keycloak) |
-| `DB_USER`, `DB_PASS`, `DB_NAME`, `KEYCLOAK_ADMIN_USER`, `KEYCLOAK_ADMIN_PASSWORD` | Solo al crear los datos por primera vez. Después hay que cambiarlas también dentro de PostgreSQL o Keycloak |
+| `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `KEYCLOAK_ADMIN_USER`, `KEYCLOAK_ADMIN_PASSWORD` | Solo al crear los datos por primera vez. Después hay que cambiarlas también dentro de PostgreSQL o Keycloak |
 | `SEED_ADMIN_*` | Solo al crear el primer administrador |
 
-`DB_SYNCHRONIZE=true` crea y actualiza las tablas al arrancar. Es necesario porque el proyecto aún no tiene migraciones:
+Las tablas no las crea la aplicación: salen de `backend/db-init/03-tables.sql`, que PostgreSQL ejecuta solo al crear la base.
+Un cambio de esquema se agrega como un script SQL nuevo en `db-init/` y, en una base existente, se aplica a mano:
 conviene respaldar antes de actualizar.
 
 ## 6. Operación diaria
@@ -272,11 +273,11 @@ location / {
 | Síntoma | Causa y solución |
 |---|---|
 | "Web Crypto API is not available" al entrar por IP | Versión anterior del frontend: `git pull` y `docker compose up -d --build frontend`. Si sigue, recargar el navegador sin caché |
-| "Cannot POST /sgit/api/auth/session" | Versión anterior con tres puertos: el frontend llamaba a otra aplicación o a otro prefijo. `git pull` y `docker compose up -d --build` |
+| "Cannot POST /sgit/api/v1/auth/session" | Versión anterior con tres puertos: el frontend llamaba a otra aplicación o a otro prefijo. `git pull` y `docker compose up -d --build` |
 | "Invalid parameter: redirect_uri" | Keycloak no terminó de configurarse: `docker compose logs keycloak-config`. Con un proxy HTTPS propio, revisar que reenvíe `Host` y `X-Forwarded-Proto` ([sección 8](#8-usar-https)) |
 | `502 Bad Gateway` | El servicio de destino está arrancando o detenido: `docker compose ps -a`. Keycloak puede tardar un par de minutos |
 | "Su cuenta no está habilitada" | La cuenta existe en Keycloak, pero no en SGIT o está inactiva. Crearla o activarla en Administración → Usuarios |
-| `password authentication failed` en los logs | `DB_PASS` no es la contraseña con la que se creó la base |
+| `password authentication failed` en los logs | `DB_PASSWORD` no es la contraseña con la que se creó la base |
 | `keycloak-config` termina con error de acceso | `KEYCLOAK_ADMIN_PASSWORD` no es la contraseña con la que se creó Keycloak |
 | `port is already allocated` | Cambiar ese puerto en `.env` y repetir `docker compose up -d --build` |
 | Un servicio se reinicia sin parar | `docker compose logs --tail 100 <servicio>` |
@@ -307,7 +308,7 @@ En desarrollo no hay proxy: `frontend/.env` debe tener las `NEXT_PUBLIC_*` de `.
 | Servicio | URL |
 |---|---|
 | Frontend | http://localhost:4000 |
-| API (gateway) | http://localhost:3000/sgit/api · Swagger en http://localhost:3000/docs |
+| API (gateway) | http://localhost:3000/sgit/api/v1 · documentación (Scalar) en http://localhost:3000/docs |
 | Keycloak (realm `sgit`) | http://localhost:8180 · consola en http://localhost:8180/admin (usuario `admin` / `admin`, solo desarrollo) |
 | Mailpit (correos de desarrollo) | http://localhost:8025 (o `MAILPIT_UI_PORT`) |
 | PostgreSQL | localhost:54321 (bases `sgit` y `keycloak`) |

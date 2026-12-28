@@ -1,83 +1,95 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { IsNull } from 'typeorm';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { AUDIT_LOG } from '../../domain/interfaces/audit-log.interface';
+import type { AuditLog } from '../../domain/interfaces/audit-log.interface';
+import type { IdentityClaims } from '../../domain/interfaces/identity-claims.interface';
+import type { User } from '../../domain/interfaces/user.interface';
+import { USER_REPOSITORY } from '../../domain/interfaces/user.repository.interface';
+import type { UserRepository } from '../../domain/interfaces/user.repository.interface';
+import type { AuthUser } from 'lib/dto/auth-user.interface';
+import { ErrorMessage } from 'lib/errors/error-message.enum';
+import { rpcError, toRpcException } from 'lib/errors/rpc-error.helper';
+import type { CurrentUserView } from '../interfaces/user-view.interface';
+import type { RequestContext } from '../interfaces/request-context.interface';
+import { toAuthUser } from '../mappers/user-view.mapper';
 
-import { AuditEmitterService } from 'lib/modules/audit';
-import { RpcForbiddenException } from 'lib/shared/errors';
-import { AuthUser, PermissionKey, ProfileCode } from 'lib/shared';
-
-import { IIdentityClaims } from '../../domain/interfaces/security.interface';
-import { UserORM } from '../../infrastructure/dbal/entities';
-import { UserORMRepository } from '../../infrastructure/dbal/repository/user.repository';
-import { SecurityErrors } from '../../infrastructure/errors/error-message.enum';
+const LOCATION = 'AuthService';
 
 /**
- * La autenticación (SEG-01/02/03, bloqueo por intentos, política de contraseña) la resuelve Keycloak.
- * Aquí se traduce la identidad de Keycloak al usuario SGIT con su perfil, permisos y unidades.
+ * La autenticación (SEG-01/02/03, bloqueo por intentos, política de contraseña) la resuelve Keycloak. Aquí se
+ * traduce su identidad al usuario SGIT con su perfil, permisos y unidades. Denegar por defecto.
  */
 @Injectable()
 export class AuthService {
-    private readonly logger = new Logger(AuthService.name);
+    readonly #logger = new Logger(AuthService.name);
 
     constructor(
-        private readonly users: UserORMRepository,
-        private readonly audit: AuditEmitterService,
+        @Inject(USER_REPOSITORY) private readonly userRepository: UserRepository,
+        @Inject(AUDIT_LOG) private readonly auditLog: AuditLog,
     ) {}
 
-    /** Llamado por el gateway por cada token válido (con caché corta). Denegar por defecto. */
-    async resolveIdentity(claims: IIdentityClaims): Promise<AuthUser> {
-        let user = await this.users.findByKeycloakId(claims.sub);
-        if (!user) user = await this.linkOnFirstLogin(claims);
-        if (!user?.active) throw new RpcForbiddenException(SecurityErrors.ACCOUNT_NOT_ENABLED);
-        return this.toAuthUser(user);
+    // El gateway la consulta por cada token válido (con caché corta)
+    async resolveIdentity(claims: IdentityClaims, requestId: string): Promise<AuthUser> {
+        try {
+            const user = (await this.userRepository.findByKeycloakId(claims.sub)) ?? (await this.linkOnFirstLogin(claims, requestId));
+            if (!user?.active) throw rpcError(ErrorMessage.ACCOUNT_NOT_ENABLED, LOCATION, 'resolveIdentity');
+            return toAuthUser(user);
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'resolveIdentity');
+        }
     }
 
-    /** Inicio de sesión en SGIT tras volver de Keycloak: registra el ingreso y lo audita. */
-    async startSession(actor: AuthUser) {
-        await this.users.repo.update(actor.sub, { lastLoginAt: new Date() });
-        this.audit.record({
-            source: 'ms-security',
-            action: 'LOGIN',
-            entity: 'user',
-            entityId: actor.sub,
-            actorId: actor.sub,
-            actorUsername: actor.username,
-        });
-        return this.me(actor.sub);
+    // Inicio de sesión en SGIT tras volver de Keycloak: registra el ingreso y lo audita
+    async startSession(context: RequestContext): Promise<CurrentUserView> {
+        try {
+            const actor = this.requireUser(context, 'startSession');
+            await this.userRepository.touchLastLogin(actor.sub);
+            void this.auditLog.record(context.requestId, {
+                action: 'LOGIN',
+                entity: 'user',
+                entityId: actor.sub,
+                actorId: actor.sub,
+                actorUsername: actor.username,
+            });
+            return await this.current(actor.sub);
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'startSession');
+        }
     }
 
-    async me(userId: string): Promise<AuthUser & { email: string }> {
-        const user = await this.users.findFull(userId);
-        if (!user?.active) throw new RpcForbiddenException(SecurityErrors.ACCOUNT_NOT_ENABLED);
-        return { ...this.toAuthUser(user), email: user.email };
+    async me(context: RequestContext): Promise<CurrentUserView> {
+        try {
+            return await this.current(this.requireUser(context, 'me').sub);
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'me');
+        }
     }
 
-    /** Vincula un usuario SGIT existente (mismo usuario o correo) con su cuenta de Keycloak. */
-    private async linkOnFirstLogin({ sub, username, email }: IIdentityClaims) {
-        const candidate = await this.users.findUnlinked(username, email);
+    private async current(userId: string): Promise<CurrentUserView> {
+        const user = await this.userRepository.findById(userId);
+        if (!user?.active) throw rpcError(ErrorMessage.ACCOUNT_NOT_ENABLED, LOCATION, 'current');
+        return { ...toAuthUser(user), email: user.email };
+    }
+
+    // Vincula un usuario SGIT existente (mismo usuario o correo) con su cuenta de Keycloak
+    private async linkOnFirstLogin(claims: IdentityClaims, requestId: string): Promise<User | null> {
+        const candidate = await this.userRepository.findUnlinked(claims.username, claims.email);
         if (!candidate) return null;
-        // Condicional: si varias peticiones del primer ingreso llegan a la vez, solo una vincula y audita.
-        const { affected } = await this.users.repo.update({ id: candidate.id, keycloakId: IsNull() }, { keycloakId: sub });
-        if (!affected) return this.users.findByKeycloakId(sub);
-        this.logger.log(`Usuario ${candidate.username} vinculado con Keycloak (${sub})`);
-        this.audit.record({
-            source: 'ms-security',
-            action: 'USER_IDP_LINKED',
-            entity: 'user',
-            entityId: candidate.id,
-            actorId: candidate.id,
-            actorUsername: candidate.username,
-        });
-        return this.users.findByKeycloakId(sub);
+        // Condicional: si varias solicitudes del primer ingreso llegan a la vez, solo una vincula y audita
+        if (await this.userRepository.linkIdentity(candidate.id, claims.sub)) {
+            this.#logger.log(`Usuario ${candidate.id} vinculado con su cuenta de Keycloak`);
+            void this.auditLog.record(requestId, {
+                action: 'USER_IDP_LINKED',
+                entity: 'user',
+                entityId: candidate.id,
+                actorId: candidate.id,
+                actorUsername: candidate.username,
+            });
+        }
+        return this.userRepository.findByKeycloakId(claims.sub);
     }
 
-    private toAuthUser(user: UserORM): AuthUser {
-        return {
-            sub: user.id,
-            username: user.username,
-            fullName: user.fullName,
-            profile: user.profile?.code as ProfileCode,
-            permissions: (user.profile?.permissions ?? []).map((p) => p.permission as PermissionKey),
-            unitIds: (user.units ?? []).map((u) => u.unitId),
-        };
+    private requireUser(context: RequestContext, fn: string): AuthUser {
+        if (!context.user) throw rpcError(ErrorMessage.ACCOUNT_NOT_ENABLED, LOCATION, fn);
+        return context.user;
     }
 }

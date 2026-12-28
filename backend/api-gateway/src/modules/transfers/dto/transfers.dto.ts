@@ -1,7 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsDateString, IsEnum, IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 
-import { PaginationDto, TransferStatus } from 'lib/shared';
+import { TransferStatus } from 'lib/shared/constants/inventory.enums';
+import { PaginationDto } from 'lib/shared/dtos/pagination.dto';
 
 export class TransferQueryDto extends PaginationDto {
     @ApiPropertyOptional({ enum: TransferStatus })

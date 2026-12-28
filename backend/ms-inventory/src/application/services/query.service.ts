@@ -1,166 +1,162 @@
-import ExcelJS from 'exceljs';
+import { Inject, Injectable } from '@nestjs/common';
+import { INVENTORY_SENSITIVE_PERMISSION, REPORT_SENSITIVE_PERMISSION } from '../../domain/constants/access';
+import { getContextDefinition, hasEquipmentCode, INVENTORY_CONTEXTS, SENSITIVE_FIELDS } from '../../domain/constants/inventory-contexts';
+import type { InventoryContext } from '../../domain/constants/inventory-contexts';
+import { INSTITUTIONAL_UTC_OFFSET, MAX_EXPORT_ROWS } from '../../domain/constants/limits';
+import { AUDIT_LOG } from '../../domain/interfaces/audit-log.interface';
+import type { AuditLog } from '../../domain/interfaces/audit-log.interface';
+import type { UnitRef } from '../../domain/interfaces/catalog-item.interface';
+import { ORGANIZATION_DIRECTORY } from '../../domain/interfaces/directory.interface';
+import type { OrganizationDirectory } from '../../domain/interfaces/directory.interface';
+import type { Attributes, EquipmentRecord, Page } from '../../domain/interfaces/inventory.interface';
+import { INVENTORY_REPOSITORY } from '../../domain/interfaces/inventory.repository.interface';
+import type { InventoryRepository, RecordFilter, RecordSource } from '../../domain/interfaces/inventory.repository.interface';
+import { SPREADSHEET } from '../../domain/interfaces/spreadsheet.interface';
+import type { Spreadsheet } from '../../domain/interfaces/spreadsheet.interface';
+import { catalogIdsOf } from '../../domain/services/attributes';
+import { toPage } from '../../domain/services/pages';
+import { maskSensitive, stripSensitive } from '../../domain/services/sensitive-fields';
+import { intersectUnits } from '../../domain/services/unit-access';
+import { ErrorMessage } from 'lib/errors/error-message.enum';
+import { rpcError, toRpcException } from 'lib/errors/rpc-error.helper';
+import type { GenerateReportDto, SearchInventoryDto } from '../dtos/operations.dto';
+import type { RequestContext } from '../interfaces/request-context.interface';
+import { actorOf, hasPermission, unitScopeOf } from './access';
+import { CatalogLookupService } from './catalog-lookup.service';
 
-import { Injectable } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+const LOCATION = 'QueryService';
 
-import { AuditEmitterService } from 'lib/modules/audit';
-import {
-    AppModule,
-    AuthUser,
-    getContextDefinition,
-    hasPermission,
-    INVENTORY_CONTEXTS,
-    InventoryContext,
-    InventoryVersionStatus,
-    maskSensitive,
-    pageParams,
-    perm,
-    PermissionAction,
-    scopedUnitIds,
-    SENSITIVE_FIELDS,
-    stripSensitive,
-    toPaginated,
-} from 'lib/shared';
-import { RpcBadRequestException, RpcForbiddenException } from 'lib/shared/errors';
+export interface InventorySearchItem {
+    id: string;
+    equipmentId: string;
+    code: string;
+    context: InventoryContext;
+    unit: UnitRef | null;
+    attributes: Attributes;
+}
 
-import { IQuerySearch } from '../../domain/interfaces/inventory.interface';
-import { EquipmentRecordORM, InventoryORM, InventoryVersionORM } from '../../infrastructure/dbal/entities';
-import { InventoryErrors } from '../../infrastructure/errors/error-message.enum';
-import { CatalogProxy } from '../../infrastructure/proxies/catalog.proxy';
-import { OrganizationProxy } from '../../infrastructure/proxies/organization.proxy';
-import { catalogIdsOf } from '../helpers/attributes';
-
-/** CON-01 / REP-01: consulta filtrada por asignación; exportación solo de campos permitidos. */
+/** CON-01 / REP-01: consulta filtrada por asignación; la exportación solo incluye los campos permitidos. */
 @Injectable()
 export class QueryService {
     constructor(
-        @InjectRepository(EquipmentRecordORM) private readonly records: Repository<EquipmentRecordORM>,
-        private readonly catalog: CatalogProxy,
-        private readonly organization: OrganizationProxy,
-        private readonly audit: AuditEmitterService,
+        @Inject(INVENTORY_REPOSITORY) private readonly inventoryRepository: InventoryRepository,
+        @Inject(ORGANIZATION_DIRECTORY) private readonly organizationDirectory: OrganizationDirectory,
+        @Inject(SPREADSHEET) private readonly spreadsheet: Spreadsheet,
+        @Inject(AUDIT_LOG) private readonly auditLog: AuditLog,
+        private readonly catalogLookup: CatalogLookupService,
     ) {}
 
-    private async baseQuery(params: IQuerySearch, user: AuthUser) {
-        const scope = scopedUnitIds(user);
-        let unitIds = params.unitIds?.length ? params.unitIds : null;
-        if (params.territoryUnitId) {
-            const territory = await this.organization.descendantIds(params.territoryUnitId);
-            unitIds = unitIds ? unitIds.filter((u) => territory.includes(u)) : territory;
+    async search(query: SearchInventoryDto, context: RequestContext): Promise<Page<InventorySearchItem> & { catalogLabels: Record<string, string> }> {
+        try {
+            const pagination = { page: query.page, size: query.size };
+            const filter = await this.filterOf(query, context);
+            if (!filter) return { ...toPage([], 0, pagination), catalogLabels: {} };
+            const [records, total] = await this.inventoryRepository.findRecordPage(filter, pagination);
+            const allowed = hasPermission(context, INVENTORY_SENSITIVE_PERMISSION);
+            const [units, catalogLabels] = await Promise.all([this.unitsOf(records, context.requestId), this.labelsOf(records, context.requestId)]);
+            const items = records.map((record) => ({
+                id: record.id,
+                equipmentId: record.equipmentId,
+                code: record.equipment.code,
+                context: record.context,
+                unit: units[record.equipment.unitId] ?? null,
+                attributes: maskSensitive(record.attributes, SENSITIVE_FIELDS[record.context], allowed),
+            }));
+            return { ...toPage(items, total, pagination), catalogLabels };
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'search');
         }
-        if (scope !== null) unitIds = unitIds ? unitIds.filter((u) => scope.includes(u)) : scope;
+    }
+
+    // Exportación Excel (base64): sin permiso sensible se omiten los campos protegidos; se audita
+    async export(query: GenerateReportDto, context: RequestContext): Promise<{ fileName: string; contentBase64: string }> {
+        try {
+            const actor = actorOf(context, LOCATION, 'export');
+            if (query.includeSensitive && !hasPermission(context, REPORT_SENSITIVE_PERMISSION))
+                throw rpcError(ErrorMessage.SENSITIVE_EXPORT_FORBIDDEN, LOCATION, 'export');
+            const includeSensitive = !!query.includeSensitive;
+            const filter = await this.filterOf(query, context);
+            const records = filter ? await this.inventoryRepository.findRecordList(filter, MAX_EXPORT_ROWS) : [];
+            const [units, labels] = await Promise.all([this.unitsOf(records, context.requestId), this.labelsOf(records, context.requestId)]);
+            const label = (value: unknown): unknown =>
+                Array.isArray(value) ? value.map((item: string) => labels[item] ?? item).join(', ') : (labels[value as string] ?? value);
+
+            const contexts = query.context ? [getContextDefinition(query.context)] : INVENTORY_CONTEXTS.filter(hasEquipmentCode);
+            const contentBase64 = await this.spreadsheet.write(
+                contexts.map((definition) => {
+                    const fields = definition.fields.filter((field) => !field.sensitive || includeSensitive);
+                    return {
+                        name: definition.title.slice(0, 31),
+                        columns: [
+                            { header: 'Unidad', key: '_unit', width: 30 },
+                            { header: 'Código oficial unidad', key: '_unitCode', width: 18 },
+                            ...fields.map((field) => ({ header: field.label, key: field.key, width: 20 })),
+                        ],
+                        rows: records
+                            .filter((record) => record.context === definition.context)
+                            .map((record) => {
+                                const attributes = includeSensitive
+                                    ? record.attributes
+                                    : stripSensitive(record.attributes, SENSITIVE_FIELDS[definition.context]);
+                                const unit = units[record.equipment.unitId];
+                                return {
+                                    _unit: unit?.name,
+                                    _unitCode: unit?.officialCode,
+                                    ...Object.fromEntries(fields.map((field) => [field.key, label(attributes[field.key])])),
+                                };
+                            }),
+                    };
+                }),
+            );
+            void this.auditLog.record(context.requestId, {
+                action: includeSensitive ? 'REPORT_EXPORTED_SENSITIVE' : 'REPORT_EXPORTED',
+                entity: 'report',
+                actorId: actor.sub,
+                actorUsername: actor.username,
+                after: {
+                    context: query.context,
+                    unitIds: query.unitIds,
+                    territoryUnitId: query.territoryUnitId,
+                    version: query.version ?? 'current',
+                    asOf: query.asOf,
+                    rows: records.length,
+                },
+            });
+            return { fileName: `sgit_reporte_${new Date().toISOString().slice(0, 10)}.xlsx`, contentBase64 };
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'export');
+        }
+    }
+
+    // Filtro de la consulta limitado a las unidades autorizadas; null si no queda ninguna
+    private async filterOf(query: SearchInventoryDto, context: RequestContext): Promise<RecordFilter | null> {
+        let unitIds = query.unitIds?.length ? query.unitIds : null;
+        if (query.territoryUnitId)
+            unitIds = intersectUnits(unitIds, await this.organizationDirectory.findDescendantIds(query.territoryUnitId, context.requestId));
+        unitIds = intersectUnits(unitIds, unitScopeOf(context));
         if (unitIds && !unitIds.length) return null;
-
-        const qb = this.records.createQueryBuilder('r').innerJoinAndSelect('r.equipment', 'e');
-        if (params.version === 'history') {
-            // Versión aprobada vigente al cierre de la fecha de corte: la última aprobada hasta ese momento (RN-04)
-            if (!params.asOf || Number.isNaN(Date.parse(params.asOf))) throw new RpcBadRequestException(InventoryErrors.HISTORY_DATE_REQUIRED);
-            const cutoff = new Date(`${params.asOf.slice(0, 10)}T23:59:59.999-05:00`);
-            const approved = [InventoryVersionStatus.APROBADO, InventoryVersionStatus.HISTORICO];
-            qb.innerJoin(InventoryVersionORM, 'v', 'v.id = r.version_id')
-                .andWhere('v.status IN (:...approved) AND v.reviewed_at <= :cutoff', { approved, cutoff })
-                .andWhere(
-                    `NOT EXISTS (SELECT 1 FROM inventory.inventory_version v2 WHERE v2.unit_id = v.unit_id AND v2.status IN (:...approved)
-                     AND v2.reviewed_at <= :cutoff AND v2.reviewed_at > v.reviewed_at)`,
-                );
-            if (unitIds) qb.andWhere('v.unit_id IN (:...unitIds)', { unitIds });
-        } else {
-            const versionCol = params.version === 'draft' ? 'i.draft_version_id' : 'i.current_version_id';
-            qb.innerJoin(InventoryORM, 'i', `${versionCol} = r.version_id`);
-            if (unitIds) qb.andWhere('i.unit_id IN (:...unitIds)', { unitIds });
-        }
-        if (params.context) qb.andWhere('r.context = :context', { context: params.context });
-        if (params.statusId) qb.andWhere("r.attributes->>'statusId' = :statusId", { statusId: params.statusId });
-        if (params.search) qb.andWhere('e.code ILIKE :s', { s: `%${params.search}%` });
-        return qb.orderBy('e.unitId').addOrderBy('r.context').addOrderBy('e.code');
+        return { source: sourceOf(query), unitIds, context: query.context, statusId: query.statusId, search: query.search };
     }
 
-    async search(params: IQuerySearch, user: AuthUser) {
-        const { page, size, skip, take } = pageParams(params.page, params.size);
-        const qb = await this.baseQuery(params, user);
-        if (!qb) return toPaginated([], 0, page, size);
-        const [rows, total] = await qb.skip(skip).take(take).getManyAndCount();
-        const canSensitive = hasPermission(user, perm(AppModule.INVENTORY, PermissionAction.SENSITIVE));
-        const units = await this.organization.unitMap(rows.map((r) => r.equipment.unitId));
-        const labels = await this.labels(rows);
-        return {
-            ...toPaginated(
-                rows.map((r) => ({
-                    id: r.id,
-                    equipmentId: r.equipmentId,
-                    code: r.equipment.code,
-                    context: r.context,
-                    unit: units[r.equipment.unitId] ?? null,
-                    attributes: maskSensitive(r.attributes, SENSITIVE_FIELDS[r.context], canSensitive),
-                })),
-                total,
-                page,
-                size,
-            ),
-            catalogLabels: labels,
-        };
+    private async unitsOf(records: EquipmentRecord[], requestId: string): Promise<Record<string, UnitRef>> {
+        return this.organizationDirectory.findUnitsByIds(
+            records.map((record) => record.equipment.unitId),
+            requestId,
+        );
     }
 
-    /** Exportación Excel (base64); sin permiso sensible se omiten los campos protegidos; se audita. */
-    async export(params: IQuerySearch & { includeSensitive?: boolean }, user: AuthUser) {
-        const canSensitive = hasPermission(user, perm(AppModule.REPORT, PermissionAction.SENSITIVE));
-        if (params.includeSensitive && !canSensitive) throw new RpcForbiddenException('No tiene permiso para exportar datos sensibles');
-        const qb = await this.baseQuery(params, user);
-        const rows = qb ? await qb.take(20000).getMany() : [];
-        const units = await this.organization.unitMap(rows.map((r) => r.equipment.unitId));
-        const labels = await this.labels(rows);
-        const label = (v: any) => (Array.isArray(v) ? v.map((x) => labels[x] ?? x).join(', ') : (labels[v] ?? v));
-
-        const wb = new ExcelJS.Workbook();
-        wb.creator = 'SGIT-MSP';
-        const contexts = params.context
-            ? [params.context]
-            : INVENTORY_CONTEXTS.filter((c) => c.fields.some((f) => f.key === 'code')).map((c) => c.context);
-        for (const context of contexts) {
-            const def = getContextDefinition(context as InventoryContext);
-            const fields = def.fields.filter((f) => !f.sensitive || params.includeSensitive);
-            const ws = wb.addWorksheet(def.title.slice(0, 31));
-            ws.columns = [
-                { header: 'Unidad', key: '_unit', width: 30 },
-                { header: 'Código oficial unidad', key: '_unitCode', width: 18 },
-                ...fields.map((f) => ({ header: f.label, key: f.key, width: 20 })),
-            ];
-            ws.getRow(1).font = { bold: true };
-            for (const r of rows.filter((x) => x.context === context)) {
-                const attrs = params.includeSensitive ? r.attributes : stripSensitive(r.attributes, SENSITIVE_FIELDS[context]);
-                const unit = units[r.equipment.unitId];
-                ws.addRow({
-                    _unit: unit?.name,
-                    _unitCode: unit?.officialCode,
-                    ...Object.fromEntries(fields.map((f) => [f.key, label(attrs[f.key])])),
-                });
-            }
-        }
-        const buffer = await wb.xlsx.writeBuffer();
-        this.audit.record({
-            source: 'ms-inventory',
-            action: params.includeSensitive ? 'REPORT_EXPORTED_SENSITIVE' : 'REPORT_EXPORTED',
-            entity: 'report',
-            actorId: user.sub,
-            actorUsername: user.username,
-            after: {
-                context: params.context,
-                unitIds: params.unitIds,
-                territoryUnitId: params.territoryUnitId,
-                version: params.version ?? 'current',
-                asOf: params.asOf,
-                rows: rows.length,
-            },
-        });
-        return {
-            fileName: `sgit_reporte_${new Date().toISOString().slice(0, 10)}.xlsx`,
-            contentBase64: Buffer.from(buffer as ArrayBuffer).toString('base64'),
-        };
+    private async labelsOf(records: EquipmentRecord[], requestId: string): Promise<Record<string, string>> {
+        const items = await this.catalogLookup.itemsByIds(
+            records.flatMap((record) => catalogIdsOf(getContextDefinition(record.context), record.attributes)),
+            requestId,
+        );
+        return Object.fromEntries(Object.values(items).map((item) => [item.id, item.name]));
     }
+}
 
-    private async labels(rows: EquipmentRecordORM[]) {
-        const ids = rows.flatMap((r) => catalogIdsOf(getContextDefinition(r.context), r.attributes));
-        const items = await this.catalog.itemsByIds(ids);
-        return Object.fromEntries(Object.values(items).map((i) => [i.id, i.name]));
-    }
+// Versión consultada; history: la aprobada vigente al cierre de la fecha de corte (hora institucional)
+function sourceOf(query: SearchInventoryDto): RecordSource {
+    if (query.version !== 'history') return { kind: query.version ?? 'current' };
+    if (!query.asOf || Number.isNaN(Date.parse(query.asOf))) throw rpcError(ErrorMessage.HISTORY_DATE_REQUIRED, LOCATION, 'sourceOf');
+    return { kind: 'history', cutoff: new Date(`${query.asOf.slice(0, 10)}T23:59:59.999${INSTITUTIONAL_UTC_OFFSET}`) };
 }

@@ -1,20 +1,11 @@
-# compiled output
 /dist
 /node_modules
 /coverage
-*.tsbuildinfo
-
-# Logs
-logs
 *.log
-
-# OS / IDE
-.DS_Store
-/.idea
+.env
+.env.*
+!.env.example
+.idea/
 .vscode/*
 !.vscode/settings.json
 !.vscode/launch.json
-!.vscode/extensions.json
-
-# env
-.env

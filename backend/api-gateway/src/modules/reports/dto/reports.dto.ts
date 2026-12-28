@@ -2,9 +2,10 @@ import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import { IsArray, IsBoolean, IsDateString, IsEnum, IsIn, IsOptional, IsUUID, ValidateIf } from 'class-validator';
 
-import { InventoryContext, PaginationDto } from 'lib/shared';
+import { InventoryContext } from 'lib/shared/constants/inventory-contexts';
+import { PaginationDto } from 'lib/shared/dtos/pagination.dto';
 
-const toArray = ({ value }) => (value === undefined ? undefined : Array.isArray(value) ? value : String(value).split(','));
+const toArray = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.split(',') : value);
 
 export class ReportQueryDto extends PaginationDto {
     @ApiPropertyOptional({ type: [String], description: 'IDs de unidades (separados por coma)' })
@@ -34,7 +35,7 @@ export class ReportQueryDto extends PaginationDto {
     version?: 'current' | 'draft' | 'history';
 
     @ApiPropertyOptional({ description: 'Fecha de corte (YYYY-MM-DD); obligatoria con version=history', example: '2026-12-31' })
-    @ValidateIf((o) => o.version === 'history')
+    @ValidateIf((dto: ReportQueryDto) => dto.version === 'history')
     @IsDateString({ strict: true }, { message: 'asOf debe ser una fecha (YYYY-MM-DD)' })
     asOf?: string;
 

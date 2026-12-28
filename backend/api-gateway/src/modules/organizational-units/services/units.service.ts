@@ -1,7 +1,6 @@
 import { Injectable } from '@nestjs/common';
 
-import { OrganizationPattern } from 'lib/modules/proxy';
-import { AuthUser } from 'lib/shared';
+import type { RequestContext } from 'lib/context/request-context';
 
 import { MsClientService } from '../../common/services/ms-client.service';
 import { CreateUnitDto, SetContextConfigDto, UnitQueryDto, UpdateUnitDto } from '../dto/units.dto';
@@ -10,28 +9,28 @@ import { CreateUnitDto, SetContextConfigDto, UnitQueryDto, UpdateUnitDto } from 
 export class UnitsService {
     constructor(private readonly ms: MsClientService) {}
 
-    search(query: UnitQueryDto, user: AuthUser) {
-        return this.ms.send(this.ms.organization, OrganizationPattern.ORG_UNITS_SEARCH, query, user);
+    search(query: UnitQueryDto, requestContext: RequestContext) {
+        return this.ms.send('ORGANIZATION', 'SEARCH_UNITS', query, requestContext);
     }
-    find(id: string, user: AuthUser) {
-        return this.ms.send(this.ms.organization, OrganizationPattern.ORG_UNIT_FIND, { id }, user);
+    find(id: string, requestContext: RequestContext) {
+        return this.ms.send('ORGANIZATION', 'GET_UNIT', { id }, requestContext);
     }
-    children(parentId: string | null, user: AuthUser) {
-        return this.ms.send(this.ms.organization, OrganizationPattern.ORG_UNIT_CHILDREN, { parentId }, user);
+    children(parentId: string | null, requestContext: RequestContext) {
+        return this.ms.send('ORGANIZATION', 'LIST_UNIT_CHILDREN', { parentId }, requestContext);
     }
-    create(dto: CreateUnitDto, user: AuthUser) {
-        return this.ms.send(this.ms.organization, OrganizationPattern.ORG_UNIT_CREATE, dto, user);
+    create(dto: CreateUnitDto, requestContext: RequestContext) {
+        return this.ms.send('ORGANIZATION', 'CREATE_UNIT', dto, requestContext);
     }
-    update(id: string, dto: UpdateUnitDto, user: AuthUser) {
-        return this.ms.send(this.ms.organization, OrganizationPattern.ORG_UNIT_UPDATE, { id, changes: dto }, user);
+    update(id: string, dto: UpdateUnitDto, requestContext: RequestContext) {
+        return this.ms.send('ORGANIZATION', 'UPDATE_UNIT', { id, ...dto }, requestContext);
     }
-    contextConfig(user: AuthUser) {
-        return this.ms.send(this.ms.organization, OrganizationPattern.ORG_CONTEXT_CONFIG_LIST, {}, user);
+    contextConfig(requestContext: RequestContext) {
+        return this.ms.send('ORGANIZATION', 'LIST_CONTEXT_CONFIGS', {}, requestContext);
     }
-    setContextConfig(dto: SetContextConfigDto, user: AuthUser) {
-        return this.ms.send(this.ms.organization, OrganizationPattern.ORG_CONTEXT_CONFIG_SET, dto, user);
+    setContextConfig(dto: SetContextConfigDto, requestContext: RequestContext) {
+        return this.ms.send('ORGANIZATION', 'UPDATE_CONTEXT_CONFIG', dto, requestContext);
     }
-    contextsForUnit(unitId: string, user: AuthUser) {
-        return this.ms.send(this.ms.organization, OrganizationPattern.ORG_CONTEXTS_FOR_UNIT, { unitId }, user);
+    contextsForUnit(unitId: string, requestContext: RequestContext) {
+        return this.ms.send('ORGANIZATION', 'LIST_UNIT_CONTEXTS', { unitId }, requestContext);
     }
 }

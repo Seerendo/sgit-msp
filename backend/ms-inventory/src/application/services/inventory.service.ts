@@ -1,704 +1,544 @@
-import { Injectable } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, Repository } from 'typeorm';
-
-import { AuditEmitterService } from 'lib/modules/audit';
+import { Inject, Injectable } from '@nestjs/common';
+import { INVENTORY_SENSITIVE_PERMISSION } from '../../domain/constants/access';
 import {
-    AppModule,
-    assertUnitAccess,
-    AuthUser,
-    ContextDefinition,
-    EvaluationAnswer,
     getContextDefinition,
-    hasPermission,
+    hasEquipmentCode,
     INVENTORY_CONTEXTS,
     InventoryContext,
-    InventoryVersionStatus,
-    maskSensitive,
-    perm,
-    PermissionAction,
-    scopedUnitIds,
     SENSITIVE_FIELDS,
-} from 'lib/shared';
-import { RpcBadRequestException, RpcConflictException, RpcNotFoundException, RpcUnprocessableException } from 'lib/shared/errors';
-
-import {
-    IEquipmentData,
-    IEquipmentUpdateData,
-    IEvaluationData,
-    IGroupedEquipmentData,
-    IInternetLinkData,
-    ILanData,
-} from '../../domain/interfaces/inventory.interface';
-import {
-    ContextStateORM,
-    EquipmentORM,
-    EquipmentRecordORM,
-    EvaluationAnswerORM,
-    InternetLinkORM,
-    InventoryORM,
-    InventoryVersionORM,
-    LanAggregateORM,
-    ReviewObservationORM,
-} from '../../infrastructure/dbal/entities';
-import { InventoryErrors } from '../../infrastructure/errors/error-message.enum';
-import { CatalogProxy } from '../../infrastructure/proxies/catalog.proxy';
-import { OrganizationProxy } from '../../infrastructure/proxies/organization.proxy';
-import { catalogIdsOf, FieldError, linkRefsOf, sanitizeAttributes, validateCatalogRefs } from '../helpers/attributes';
+} from '../../domain/constants/inventory-contexts';
+import type { ContextDefinition } from '../../domain/constants/inventory-contexts';
+import { EvaluationAnswer, InventoryVersionStatus } from '../../domain/constants/inventory-status';
+import type { EquipmentOrigin } from '../../domain/constants/inventory-status';
+import { AUDIT_LOG } from '../../domain/interfaces/audit-log.interface';
+import type { AuditLog } from '../../domain/interfaces/audit-log.interface';
+import { ORGANIZATION_DIRECTORY } from '../../domain/interfaces/directory.interface';
+import type { OrganizationDirectory } from '../../domain/interfaces/directory.interface';
+import type { Attributes, ContextState, EvaluationAnswerRecord, ReviewObservation } from '../../domain/interfaces/inventory.interface';
+import { INVENTORY_REPOSITORY } from '../../domain/interfaces/inventory.repository.interface';
+import type { InventoryRepository, InventoryTransaction } from '../../domain/interfaces/inventory.repository.interface';
+import { linkRefsOf } from '../../domain/services/attributes';
+import type { FieldError } from '../../domain/services/attributes';
+import type { InventoryProgress } from '../../domain/services/progress';
+import { maskSensitive, stripSensitive } from '../../domain/services/sensitive-fields';
+import type { AuthUser } from 'lib/dto/auth-user.interface';
+import { ErrorMessage } from 'lib/errors/error-message.enum';
+import { rpcError, toRpcException } from 'lib/errors/rpc-error.helper';
+import type {
+    CreateEquipmentDto,
+    CreateGroupedEquipmentDto,
+    CreateSubmissionDto,
+    UpdateEquipmentDto,
+    UpdateEvaluationDto,
+    UpdateInternetLinkDto,
+    UpdateLanDto,
+    VersionedContextDto,
+} from '../dtos/inventory.dto';
+import type { RequestContext } from '../interfaces/request-context.interface';
+import { toVersionView } from '../mappers/version-view.mapper';
+import type { VersionView } from '../mappers/version-view.mapper';
+import { assertUnitAccess, hasPermission } from './access';
+import { CatalogLookupService } from './catalog-lookup.service';
 import { DraftService } from './draft.service';
 import { ProgressService } from './progress.service';
 
-const SENSITIVE_PERM = perm(AppModule.INVENTORY, PermissionAction.SENSITIVE);
+const LOCATION = 'InventoryService';
 
+export interface InventorySummary {
+    unitId: string;
+    enabledContexts: InventoryContext[];
+    draft: VersionView | null;
+    current: VersionView | null;
+    progress: InventoryProgress | null;
+    observations: ReviewObservation[];
+}
+
+export interface EvaluationView {
+    versionId?: string;
+    rowVersion?: number;
+    answers: EvaluationAnswerRecord[];
+    state: ContextState | null;
+}
+
+export interface EquipmentListView {
+    versionId: string | null;
+    status?: InventoryVersionStatus;
+    rowVersion?: number;
+    items: Record<string, unknown>[];
+    catalogLabels: Record<string, string>;
+}
+
+export interface PersistedEquipment {
+    rowVersion: number;
+    created: { id: string; equipmentId: string; code: string }[];
+    quantity: number;
+}
+
+export interface EquipmentBatch {
+    unitId: string;
+    definition: ContextDefinition;
+    rows: Attributes[];
+    rowVersion?: number;
+    origin: EquipmentOrigin;
+}
+
+/** Registro del inventario de una unidad sobre su borrador (INV-00 … INV-09). */
 @Injectable()
 export class InventoryService {
     constructor(
-        private readonly dataSource: DataSource,
-        private readonly drafts: DraftService,
-        private readonly progress: ProgressService,
-        private readonly catalog: CatalogProxy,
-        private readonly organization: OrganizationProxy,
-        private readonly audit: AuditEmitterService,
-        @InjectRepository(InventoryORM) private readonly inventories: Repository<InventoryORM>,
-        @InjectRepository(InventoryVersionORM) private readonly versions: Repository<InventoryVersionORM>,
-        @InjectRepository(EquipmentRecordORM) private readonly records: Repository<EquipmentRecordORM>,
-        @InjectRepository(EquipmentORM) private readonly equipment: Repository<EquipmentORM>,
-        @InjectRepository(EvaluationAnswerORM) private readonly answers: Repository<EvaluationAnswerORM>,
-        @InjectRepository(ContextStateORM) private readonly states: Repository<ContextStateORM>,
-        @InjectRepository(LanAggregateORM) private readonly lans: Repository<LanAggregateORM>,
-        @InjectRepository(InternetLinkORM) private readonly links: Repository<InternetLinkORM>,
-        @InjectRepository(ReviewObservationORM) private readonly observations: Repository<ReviewObservationORM>,
+        @Inject(INVENTORY_REPOSITORY) private readonly inventoryRepository: InventoryRepository,
+        @Inject(ORGANIZATION_DIRECTORY) private readonly organizationDirectory: OrganizationDirectory,
+        @Inject(AUDIT_LOG) private readonly auditLog: AuditLog,
+        private readonly draftService: DraftService,
+        private readonly progressService: ProgressService,
+        private readonly catalogLookup: CatalogLookupService,
     ) {}
 
-    contextsDefinition() {
+    contextsDefinition(): ContextDefinition[] {
         return INVENTORY_CONTEXTS;
     }
 
-    /** INV-00: pendientes, contextos habilitados y última versión aprobada. */
-    async summary(unitId: string, user: AuthUser) {
-        assertUnitAccess(user, unitId);
-        const inventory = await this.drafts.getInventory(unitId);
-        const enabled = await this.organization.enabledContexts(unitId);
-        const [draft, current] = await Promise.all([
-            inventory.draftVersionId ? this.versions.findOneBy({ id: inventory.draftVersionId }) : null,
-            inventory.currentVersionId ? this.versions.findOneBy({ id: inventory.currentVersionId }) : null,
-        ]);
-        const working = draft ?? current;
-        const progress = working ? await this.progress.compute(working.id, enabled) : null;
-        const observations = draft ? await this.observations.find({ where: { versionId: draft.id }, order: { createdAt: 'DESC' } }) : [];
-        return {
-            unitId,
-            enabledContexts: enabled,
-            draft: draft ? this.versionView(draft) : null,
-            current: current ? this.versionView(current) : null,
-            progress,
-            observations,
-        };
-    }
-
-    openDraft(unitId: string, user: AuthUser) {
-        assertUnitAccess(user, unitId);
-        return this.drafts.openDraft(unitId, user).then((v) => this.versionView(v));
-    }
-
-    /** INV-01/02/05/06: evaluación general Sí / No / No aplica. */
-    async saveEvaluation(data: IEvaluationData, user: AuthUser) {
-        assertUnitAccess(user, data.unitId);
-        const def = await this.enabledDefinition(data.unitId, data.context);
-        for (const a of data.answers ?? []) {
-            if (!def.questions.some((q) => q.code === a.questionCode))
-                throw new RpcBadRequestException(`${InventoryErrors.INVALID_QUESTION}: ${a.questionCode}`);
-            if (a.answer === EvaluationAnswer.NA && !a.justification?.trim())
-                throw new RpcBadRequestException(`${InventoryErrors.NA_JUSTIFICATION} (${a.questionCode})`);
+    // INV-00: pendientes, contextos habilitados y última versión aprobada
+    async summary(unitId: string, context: RequestContext): Promise<InventorySummary> {
+        try {
+            assertUnitAccess(context, unitId, LOCATION, 'summary');
+            const inventory = await this.inventoryRepository.findOrCreateInventory(unitId);
+            const enabled = await this.organizationDirectory.findEnabledContexts(unitId, context.requestId);
+            const [draft, current] = await Promise.all([
+                inventory.draftVersionId ? this.inventoryRepository.findVersion(inventory.draftVersionId) : null,
+                inventory.currentVersionId ? this.inventoryRepository.findVersion(inventory.currentVersionId) : null,
+            ]);
+            const working = draft ?? current;
+            return {
+                unitId,
+                enabledContexts: enabled,
+                draft: draft ? toVersionView(draft) : null,
+                current: current ? toVersionView(current) : null,
+                progress: working ? await this.progressService.compute(working.id, enabled, context.requestId) : null,
+                observations: draft ? await this.inventoryRepository.findObservations(draft.id) : [],
+            };
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'summary');
         }
-        if (data.notApplicable && !data.notApplicableJustification?.trim()) throw new RpcBadRequestException(InventoryErrors.NA_JUSTIFICATION);
+    }
 
-        return this.dataSource.transaction(async (em) => {
-            const draft = await this.drafts.lockEditableDraft(em, data.unitId, data.rowVersion);
-            for (const a of data.answers ?? []) {
-                await em.upsert(
-                    EvaluationAnswerORM,
-                    {
-                        versionId: draft.id,
-                        context: def.context,
-                        questionCode: a.questionCode,
-                        answer: a.answer,
-                        justification: a.justification?.trim() || null,
-                    },
-                    ['versionId', 'questionCode'],
-                );
+    async openDraft(unitId: string, context: RequestContext): Promise<VersionView> {
+        try {
+            const actor = assertUnitAccess(context, unitId, LOCATION, 'openDraft');
+            return toVersionView(
+                await this.inventoryRepository.transaction((transaction) => this.draftService.open(transaction, unitId, actor, context.requestId)),
+            );
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'openDraft');
+        }
+    }
+
+    // INV-01/02/05/06: evaluación general Sí / No / No aplica
+    async saveEvaluation(data: UpdateEvaluationDto, context: RequestContext): Promise<{ rowVersion: number }> {
+        try {
+            const actor = assertUnitAccess(context, data.unitId, LOCATION, 'saveEvaluation');
+            const definition = await this.enabledDefinition(data.unitId, data.context, context.requestId);
+            for (const answer of data.answers) {
+                if (!definition.questions.some((question) => question.code === answer.questionCode))
+                    throw rpcError(ErrorMessage.INVALID_QUESTION, LOCATION, 'saveEvaluation', [answer.questionCode]);
+                if (answer.answer === EvaluationAnswer.NA && !answer.justification?.trim())
+                    throw rpcError(ErrorMessage.NA_JUSTIFICATION, LOCATION, 'saveEvaluation', [answer.questionCode]);
             }
-            if (data.notApplicable !== undefined) {
-                await em.upsert(
-                    ContextStateORM,
-                    {
+            if (data.notApplicable && !data.notApplicableJustification?.trim())
+                throw rpcError(ErrorMessage.NA_JUSTIFICATION, LOCATION, 'saveEvaluation');
+
+            return await this.inventoryRepository.transaction(async (transaction) => {
+                const draft = await this.draftService.lockEditable(transaction, data.unitId, data.rowVersion);
+                for (const answer of data.answers) {
+                    await transaction.upsertAnswer({
                         versionId: draft.id,
-                        context: def.context,
-                        notApplicable: !!data.notApplicable,
+                        context: definition.context,
+                        questionCode: answer.questionCode,
+                        answer: answer.answer,
+                        justification: answer.justification?.trim() || null,
+                    });
+                }
+                if (data.notApplicable !== undefined) {
+                    await transaction.upsertContextState({
+                        versionId: draft.id,
+                        context: definition.context,
+                        notApplicable: data.notApplicable,
                         justification: data.notApplicableJustification?.trim() || null,
-                    },
-                    ['versionId', 'context'],
-                );
-            }
-            const rowVersion = await this.drafts.touch(em, draft);
-            this.audit.record({
-                source: 'ms-inventory',
-                action: 'EVALUATION_SAVED',
-                entity: 'inventory_version',
-                entityId: draft.id,
-                unitId: data.unitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                after: { context: def.context, answers: data.answers },
+                    });
+                }
+                const rowVersion = await this.draftService.touch(transaction, draft);
+                void this.audit(context.requestId, actor, data.unitId, 'EVALUATION_SAVED', 'inventory_version', draft.id, undefined, {
+                    context: definition.context,
+                    answers: data.answers,
+                });
+                return { rowVersion };
             });
-            return { rowVersion };
-        });
-    }
-
-    async evaluation(unitId: string, context: InventoryContext, selector: string, user: AuthUser) {
-        assertUnitAccess(user, unitId);
-        const version = await this.drafts.resolveVersion(unitId, selector);
-        if (!version) return { answers: [], state: null };
-        const [answers, state] = await Promise.all([
-            this.answers.findBy({ versionId: version.id, context }),
-            this.states.findOneBy({ versionId: version.id, context }),
-        ]);
-        return { versionId: version.id, rowVersion: version.rowVersion, answers, state };
-    }
-
-    /** Lista equipos de un contexto en la versión indicada, con etiquetas de catálogo y enmascarado (RN-15). */
-    async listEquipment(unitId: string, context: InventoryContext, selector: string, user: AuthUser) {
-        assertUnitAccess(user, unitId);
-        const def = getContextDefinition(context);
-        const version = await this.drafts.resolveVersion(unitId, selector);
-        if (!version) return { versionId: null, items: [], catalogLabels: {} };
-        const canSensitive = hasPermission(user, SENSITIVE_PERM);
-
-        let items: any[];
-        if (context === InventoryContext.RED_LAN) {
-            items = (await this.lans.findBy({ versionId: version.id })).map((l) => ({ id: l.id, attributes: l.attributes }));
-        } else if (context === InventoryContext.SERVICIOS_INTERNET) {
-            items = (await this.links.findBy({ versionId: version.id })).map((l) => ({
-                id: l.id,
-                linkIdentifier: l.linkIdentifier,
-                attributes: l.attributes,
-            }));
-        } else {
-            const rows = await this.records.find({
-                where: { versionId: version.id, context },
-                relations: { equipment: true },
-                order: { equipment: { code: 'ASC' } },
-            });
-            items = rows.map((r) => ({
-                id: r.id,
-                equipmentId: r.equipmentId,
-                code: r.equipment.code,
-                origin: r.equipment.origin,
-                attributes: r.attributes,
-                updatedAt: r.updatedAt,
-            }));
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'saveEvaluation');
         }
-        items = items.map((i) => ({ ...i, attributes: maskSensitive(i.attributes, SENSITIVE_FIELDS[context], canSensitive) }));
-        const catalogLabels = await this.labels(
-            def,
-            items.map((i) => i.attributes),
-        );
-        return { versionId: version.id, status: version.status, rowVersion: version.rowVersion, items, catalogLabels };
     }
 
-    /** INV-03/04/06/07: registro individual. */
-    async createEquipment(data: IEquipmentData, user: AuthUser) {
+    async evaluation(query: VersionedContextDto, context: RequestContext): Promise<EvaluationView> {
+        try {
+            assertUnitAccess(context, query.unitId, LOCATION, 'evaluation');
+            const version = await this.draftService.resolve(query.unitId, query.version ?? 'draft');
+            if (!version) return { answers: [], state: null };
+            const [answers, state] = await Promise.all([
+                this.inventoryRepository.findAnswers(version.id, query.context),
+                this.inventoryRepository.findContextState(version.id, query.context),
+            ]);
+            return { versionId: version.id, rowVersion: version.rowVersion, answers, state };
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'evaluation');
+        }
+    }
+
+    // Registros de un contexto en la versión indicada, con nombres de catálogo y campos sensibles enmascarados (RN-15)
+    async listEquipment(query: VersionedContextDto, context: RequestContext): Promise<EquipmentListView> {
+        try {
+            assertUnitAccess(context, query.unitId, LOCATION, 'listEquipment');
+            const definition = getContextDefinition(query.context);
+            const version = await this.draftService.resolve(query.unitId, query.version ?? 'draft');
+            if (!version) return { versionId: null, items: [], catalogLabels: {} };
+
+            let items: { attributes: Attributes; [key: string]: unknown }[];
+            if (query.context === InventoryContext.RED_LAN) {
+                items = (await this.inventoryRepository.findLanAggregates(version.id)).map((lan) => ({ id: lan.id, attributes: lan.attributes }));
+            } else if (query.context === InventoryContext.SERVICIOS_INTERNET) {
+                items = (await this.inventoryRepository.findInternetLinks(version.id)).map((link) => ({
+                    id: link.id,
+                    linkIdentifier: link.linkIdentifier,
+                    attributes: link.attributes,
+                }));
+            } else {
+                items = (await this.inventoryRepository.findRecords(version.id, query.context)).map((record) => ({
+                    id: record.id,
+                    equipmentId: record.equipmentId,
+                    code: record.equipment.code,
+                    origin: record.equipment.origin,
+                    attributes: record.attributes,
+                    updatedAt: record.updatedAt,
+                }));
+            }
+            const allowed = hasPermission(context, INVENTORY_SENSITIVE_PERMISSION);
+            const masked = items.map((item) => ({ ...item, attributes: maskSensitive(item.attributes, SENSITIVE_FIELDS[query.context], allowed) }));
+            const catalogLabels = await this.catalogLookup.labels(
+                definition,
+                masked.map((item) => item.attributes),
+                context.requestId,
+            );
+            return { versionId: version.id, status: version.status, rowVersion: version.rowVersion, items: masked, catalogLabels };
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'listEquipment');
+        }
+    }
+
+    // INV-03/04/06/07: registro individual
+    async createEquipment(data: CreateEquipmentDto, context: RequestContext): Promise<PersistedEquipment> {
+        const code = data.attributes.code;
+        const serialNumber = data.attributes.serialNumber;
         return this.createGrouped(
             {
                 unitId: data.unitId,
                 context: data.context,
                 common: data.attributes,
-                items: [{ code: data.attributes?.code, serialNumber: data.attributes?.serialNumber }],
+                items: [
+                    {
+                        code: typeof code === 'string' || typeof code === 'number' ? String(code) : '',
+                        serialNumber: typeof serialNumber === 'string' ? serialNumber : undefined,
+                    },
+                ],
                 rowVersion: data.rowVersion,
             },
-            user,
+            context,
             'MANUAL',
         );
     }
 
-    /** INV-09 / RN-09: registro agrupado → un bien por código; valida todos antes de guardar (atómico). */
-    async createGrouped(data: IGroupedEquipmentData, user: AuthUser, origin: EquipmentORM['origin'] = 'AGRUPADO', em?: EntityManager) {
-        assertUnitAccess(user, data.unitId);
-        const def = await this.enabledDefinition(data.unitId, data.context);
-        if (!def.fields.some((f) => f.key === 'code')) throw new RpcBadRequestException(InventoryErrors.CONTEXT_KIND);
+    // INV-09 / RN-09: registro agrupado, un bien por código; valida todos antes de guardar (atómico)
+    async createGrouped(data: CreateGroupedEquipmentDto, context: RequestContext, origin: EquipmentOrigin = 'AGRUPADO'): Promise<PersistedEquipment> {
+        try {
+            assertUnitAccess(context, data.unitId, LOCATION, 'createGrouped');
+            const definition = await this.enabledDefinition(data.unitId, data.context, context.requestId);
+            if (!hasEquipmentCode(definition)) throw rpcError(ErrorMessage.CONTEXT_KIND, LOCATION, 'createGrouped');
 
-        const codes = (data.items ?? []).map((i) => String(i.code ?? '').trim());
-        if (!codes.length || codes.some((c) => !c)) throw new RpcBadRequestException('Debe indicar el código de inventario de cada equipo');
-        const repeated = codes.filter((c, i) => codes.indexOf(c) !== i);
-        if (repeated.length) throw new RpcConflictException(InventoryErrors.DUPLICATE_IN_BATCH, { codes: [...new Set(repeated)] });
+            const codes = data.items.map((item) => item.code.trim());
+            if (!codes.length || codes.some((code) => !code)) throw rpcError(ErrorMessage.EQUIPMENT_CODE_REQUIRED, LOCATION, 'createGrouped');
+            const repeated = codes.filter((code, index) => codes.indexOf(code) !== index);
+            if (repeated.length) throw rpcError(ErrorMessage.DUPLICATE_IN_BATCH, LOCATION, 'createGrouped', { codes: [...new Set(repeated)] });
 
-        const prepared = await Promise.all(
-            data.items.map(async (item) => {
-                const attrs = {
-                    ...data.common,
-                    code: String(item.code).trim(),
-                    ...(item.serialNumber !== undefined ? { serialNumber: item.serialNumber } : {}),
-                };
-                return this.validateAttributes(def, attrs);
-            }),
-        );
-
-        return this.persistEquipment({ unitId: data.unitId, def, rows: prepared, rowVersion: data.rowVersion, origin }, user, em);
-    }
-
-    /** Inserta bienes ya validados en el borrador: un ID invariable por código (RN-08/09/11). Atómico. */
-    async persistEquipment(
-        params: { unitId: string; def: ContextDefinition; rows: Record<string, any>[]; rowVersion?: number; origin: EquipmentORM['origin'] },
-        user: AuthUser,
-        em?: EntityManager,
-    ) {
-        const { unitId, def, origin } = params;
-        // RN-15: sin permiso sensible no se graban campos sensibles (igual que en edición y enlaces)
-        const canSensitive = hasPermission(user, SENSITIVE_PERM);
-        const rows = canSensitive
-            ? params.rows
-            : params.rows.map((r) => Object.fromEntries(Object.entries(r).filter(([k]) => !SENSITIVE_FIELDS[def.context].includes(k))));
-        const codes = rows.map((r) => r.code);
-        const run = async (m: EntityManager) => {
-            const draft = await this.drafts.lockEditableDraft(m, unitId, params.rowVersion);
-            if (def.equipmentEnabledWhen) {
-                const a = await m.findOneBy(EvaluationAnswerORM, { versionId: draft.id, questionCode: def.equipmentEnabledWhen.question });
-                if (a?.answer !== def.equipmentEnabledWhen.answer) throw new RpcUnprocessableException(InventoryErrors.FIREWALL_DISABLED);
-            }
-            const taken = await m.find(EquipmentORM, { where: { unitId, code: In(codes) } });
-            if (taken.length) throw new RpcConflictException(InventoryErrors.DUPLICATE_CODE, { codes: taken.map((t) => t.code) });
-            await this.assertLinkRefs(m, draft.id, def, rows);
-
-            const created = [];
-            for (const attrs of rows) {
-                const eq = await m.save(
-                    m.create(EquipmentORM, { unitId, context: def.context, ownerId: attrs.ownerId, code: attrs.code, origin, createdBy: user.sub }),
-                );
-                const rec = await m.save(
-                    m.create(EquipmentRecordORM, {
-                        versionId: draft.id,
-                        equipmentId: eq.id,
-                        context: def.context,
-                        attributes: attrs,
-                        updatedBy: user.sub,
-                    }),
-                );
-                created.push({ id: rec.id, equipmentId: eq.id, code: eq.code });
-            }
-            const rowVersion = await this.drafts.touch(m, draft);
-            this.audit.record({
-                source: 'ms-inventory',
-                action: origin === 'IMPORTACION' ? 'EQUIPMENT_IMPORTED' : created.length > 1 ? 'EQUIPMENT_CREATED_GROUPED' : 'EQUIPMENT_CREATED',
-                entity: 'equipment',
-                entityId: created.length === 1 ? created[0].equipmentId : undefined,
-                unitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                after: { context: def.context, codes },
-            });
-            return { rowVersion, created, quantity: created.length };
-        };
-        return em ? run(em) : this.dataSource.transaction(run);
-    }
-
-    /** Actualiza características de un equipo en el borrador (no cambia ID; RN-08). */
-    async updateEquipment(data: IEquipmentUpdateData, user: AuthUser) {
-        assertUnitAccess(user, data.unitId);
-        return this.dataSource.transaction(async (em) => {
-            const draft = await this.drafts.lockEditableDraft(em, data.unitId, data.rowVersion);
-            const record = await em.findOne(EquipmentRecordORM, {
-                where: { id: data.recordId, versionId: draft.id },
-                relations: { equipment: true },
-            });
-            if (!record) throw new RpcNotFoundException(InventoryErrors.RECORD_NOT_FOUND);
-            const def = getContextDefinition(record.context);
-
-            // Campos sensibles: sin permiso se conservan los valores existentes
-            const incoming = { ...data.attributes };
-            if (!hasPermission(user, SENSITIVE_PERM)) for (const k of SENSITIVE_FIELDS[record.context]) delete incoming[k];
-            const merged = { ...record.attributes, ...incoming };
-            const attrs = await this.validateAttributes(def, merged);
-            await this.assertLinkRefs(em, draft.id, def, [attrs]);
-
-            if (attrs.code !== record.equipment.code) {
-                const taken = await em.findOneBy(EquipmentORM, { unitId: data.unitId, code: attrs.code });
-                if (taken && taken.id !== record.equipmentId) throw new RpcConflictException(InventoryErrors.DUPLICATE_CODE, { codes: [attrs.code] });
-            }
-            await em.update(EquipmentORM, record.equipmentId, { code: attrs.code, ownerId: attrs.ownerId });
-            const before = record.attributes;
-            await em.update(EquipmentRecordORM, record.id, { attributes: attrs, updatedBy: user.sub });
-            const rowVersion = await this.drafts.touch(em, draft);
-            this.audit.record({
-                source: 'ms-inventory',
-                action: 'EQUIPMENT_UPDATED',
-                entity: 'equipment',
-                entityId: record.equipmentId,
-                unitId: data.unitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                before,
-                after: attrs,
-            });
-            return { rowVersion };
-        });
-    }
-
-    /** INV-05: reemplaza el conjunto de agregados LAN del borrador. */
-    async saveLan(data: ILanData, user: AuthUser) {
-        assertUnitAccess(user, data.unitId);
-        const def = await this.enabledDefinition(data.unitId, InventoryContext.RED_LAN);
-        const prepared = await Promise.all((data.aggregates ?? []).map((a) => this.validateAttributes(def, a)));
-        return this.dataSource.transaction(async (em) => {
-            const draft = await this.drafts.lockEditableDraft(em, data.unitId, data.rowVersion);
-            await em.delete(LanAggregateORM, { versionId: draft.id });
-            if (prepared.length)
-                await em.insert(
-                    LanAggregateORM,
-                    prepared.map((attributes) => ({ versionId: draft.id, attributes })),
-                );
-            const rowVersion = await this.drafts.touch(em, draft);
-            this.audit.record({
-                source: 'ms-inventory',
-                action: 'LAN_SAVED',
-                entity: 'inventory_version',
-                entityId: draft.id,
-                unitId: data.unitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                after: { aggregates: prepared },
-            });
-            return { rowVersion };
-        });
-    }
-
-    /** INV-08: alta/edición de enlace (identificación única por unidad). */
-    async saveInternetLink(data: IInternetLinkData, user: AuthUser) {
-        assertUnitAccess(user, data.unitId);
-        const def = await this.enabledDefinition(data.unitId, InventoryContext.SERVICIOS_INTERNET);
-        return this.dataSource.transaction(async (em) => {
-            const draft = await this.drafts.lockEditableDraft(em, data.unitId, data.rowVersion);
-            const existing = data.linkId ? await em.findOneBy(InternetLinkORM, { id: data.linkId, versionId: draft.id }) : null;
-            if (data.linkId && !existing) throw new RpcNotFoundException(InventoryErrors.RECORD_NOT_FOUND);
-            const incoming = { ...data.attributes };
-            if (!hasPermission(user, SENSITIVE_PERM)) for (const k of SENSITIVE_FIELDS[def.context]) delete incoming[k];
-            const attrs = await this.validateAttributes(def, { ...(existing?.attributes ?? {}), ...incoming });
-            if (!attrs.linkIdentifier) throw new RpcBadRequestException('La identificación del enlace es obligatoria');
-
-            const dup = await em.findOneBy(InternetLinkORM, { versionId: draft.id, linkIdentifier: attrs.linkIdentifier });
-            if (dup && dup.id !== existing?.id) throw new RpcConflictException('La identificación del enlace ya existe en la unidad');
-            let id = existing?.id;
-            if (existing) {
-                await em.update(InternetLinkORM, existing.id, { linkIdentifier: attrs.linkIdentifier, attributes: attrs });
-                if (existing.linkIdentifier !== attrs.linkIdentifier) await this.renameLinkRefs(em, draft.id, existing.linkIdentifier, attrs.linkIdentifier);
-            }
-            else
-                id = (await em.save(em.create(InternetLinkORM, { versionId: draft.id, linkIdentifier: attrs.linkIdentifier, attributes: attrs }))).id;
-            const rowVersion = await this.drafts.touch(em, draft);
-            this.audit.record({
-                source: 'ms-inventory',
-                action: existing ? 'INTERNET_LINK_UPDATED' : 'INTERNET_LINK_CREATED',
-                entity: 'internet_link',
-                entityId: id,
-                unitId: data.unitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                before: existing?.attributes,
-                after: attrs,
-            });
-            return { id, rowVersion };
-        });
-    }
-
-    /** INV-00: enviar a revisión; bloquear envío incompleto. */
-    async submit(unitId: string, rowVersion: number, user: AuthUser) {
-        assertUnitAccess(user, unitId);
-        const enabled = await this.organization.enabledContexts(unitId);
-        return this.dataSource.transaction(async (em) => {
-            const draft = await this.drafts.lockEditableDraft(em, unitId, rowVersion);
-            const result = await this.progress.compute(draft.id, enabled);
-            const incomplete = result.contexts.filter((c) => c.enabled && c.pending.length);
-            if (incomplete.length)
-                throw new RpcUnprocessableException(
-                    InventoryErrors.INCOMPLETE,
-                    incomplete.map((c) => ({ context: c.context, title: c.title, pending: c.pending })),
-                );
-
-            await em.update(InventoryVersionORM, draft.id, {
-                status: InventoryVersionStatus.PENDIENTE_REVISION,
-                enabledContexts: enabled,
-                progress: result.progress,
-                submittedAt: new Date(),
-                submittedBy: user.sub,
-                submittedByUsername: user.username,
-            });
-            this.audit.record({
-                source: 'ms-inventory',
-                action: 'INVENTORY_SUBMITTED',
-                entity: 'inventory_version',
-                entityId: draft.id,
-                unitId,
-                actorId: user.sub,
-                actorUsername: user.username,
-                after: { number: draft.number },
-            });
-            return this.versionView(await em.findOneByOrFail(InventoryVersionORM, { id: draft.id }));
-        });
-    }
-
-    /** HIS-01: versiones de la unidad. */
-    async versionsList(unitId: string, user: AuthUser) {
-        assertUnitAccess(user, unitId);
-        const rows = await this.versions.find({ where: { unitId }, order: { number: 'DESC' } });
-        const inventory = await this.drafts.getInventory(unitId);
-        return rows.map((v) => ({
-            ...this.versionView(v),
-            isCurrent: v.id === inventory.currentVersionId,
-            isDraft: v.id === inventory.draftVersionId,
-        }));
-    }
-
-    /** Detalle completo de una versión (para revisión, historial y comparación). */
-    async versionDetail(versionId: string, user: AuthUser) {
-        const version = await this.drafts.findVersion(versionId);
-        assertUnitAccess(user, version.unitId);
-        const canSensitive = hasPermission(user, SENSITIVE_PERM);
-        const [answers, states, records, lans, links, observations] = await Promise.all([
-            this.answers.findBy({ versionId }),
-            this.states.findBy({ versionId }),
-            this.records.find({ where: { versionId }, relations: { equipment: true } }),
-            this.lans.findBy({ versionId }),
-            this.links.findBy({ versionId }),
-            this.observations.find({ where: { versionId }, order: { createdAt: 'DESC' } }),
-        ]);
-        const contexts = await Promise.all(
-            INVENTORY_CONTEXTS.map(async (def) => {
-                const rows =
-                    def.context === InventoryContext.RED_LAN
-                        ? lans.map((l) => ({ id: l.id, attributes: l.attributes }))
-                        : def.context === InventoryContext.SERVICIOS_INTERNET
-                          ? links.map((l) => ({ id: l.id, attributes: l.attributes }))
-                          : records
-                                .filter((r) => r.context === def.context)
-                                .map((r) => ({ id: r.id, equipmentId: r.equipmentId, code: r.equipment.code, attributes: r.attributes }));
-                const masked = rows.map((r) => ({ ...r, attributes: maskSensitive(r.attributes, SENSITIVE_FIELDS[def.context], canSensitive) }));
-                return {
-                    context: def.context,
-                    title: def.title,
-                    answers: answers.filter((a) => a.context === def.context),
-                    state: states.find((s) => s.context === def.context) ?? null,
-                    items: masked,
-                    catalogLabels: await this.labels(
-                        def,
-                        masked.map((m) => m.attributes),
+            const rows = await Promise.all(
+                data.items.map((item) =>
+                    this.catalogLookup.validAttributes(
+                        definition,
+                        { ...data.common, code: item.code.trim(), ...(item.serialNumber !== undefined ? { serialNumber: item.serialNumber } : {}) },
+                        context.requestId,
                     ),
-                };
-            }),
-        );
-        return { version: this.versionView(version), contexts, observations };
-    }
-
-    /**
-     * HIS-01 "Comparar": diferencias de `fromVersionId` a `toVersionId` (misma unidad).
-     * Equipos se emparejan por ID invariable (RN-08), enlaces por identificación y agregados LAN por categoría + estado.
-     * Sin permiso sensible, los campos protegidos no se comparan ni se devuelven (RN-15).
-     */
-    async compareVersions(fromVersionId: string, toVersionId: string, user: AuthUser) {
-        const [from, to] = await Promise.all([this.drafts.findVersion(fromVersionId), this.drafts.findVersion(toVersionId)]);
-        if (from.unitId !== to.unitId) throw new RpcBadRequestException(InventoryErrors.COMPARE_OTHER_UNIT);
-        assertUnitAccess(user, from.unitId);
-        const canSensitive = hasPermission(user, SENSITIVE_PERM);
-        const [a, b] = await Promise.all([this.versionContent(from.id), this.versionContent(to.id)]);
-        const same = (x: unknown, y: unknown) => JSON.stringify(x ?? null) === JSON.stringify(y ?? null);
-
-        const contexts = await Promise.all(
-            INVENTORY_CONTEXTS.map(async (def) => {
-                const hidden = new Set(canSensitive ? [] : SENSITIVE_FIELDS[def.context]);
-                const visible = (attrs: Record<string, any>) => Object.fromEntries(Object.entries(attrs ?? {}).filter(([k]) => !hidden.has(k)));
-
-                const answers = def.questions
-                    .map((q) => {
-                        const x = a.answers.find((r) => r.context === def.context && r.questionCode === q.code);
-                        const y = b.answers.find((r) => r.context === def.context && r.questionCode === q.code);
-                        return {
-                            questionCode: q.code,
-                            label: q.label,
-                            from: x ? { answer: x.answer, justification: x.justification } : null,
-                            to: y ? { answer: y.answer, justification: y.justification } : null,
-                        };
-                    })
-                    .filter((d) => !same(d.from, d.to));
-
-                const sa = a.states.find((s) => s.context === def.context);
-                const sb = b.states.find((s) => s.context === def.context);
-                const notApplicable =
-                    !!sa?.notApplicable === !!sb?.notApplicable && (sa?.justification ?? null) === (sb?.justification ?? null)
-                        ? null
-                        : {
-                              from: { notApplicable: !!sa?.notApplicable, justification: sa?.justification ?? null },
-                              to: { notApplicable: !!sb?.notApplicable, justification: sb?.justification ?? null },
-                          };
-
-                const ia = a.items(def.context);
-                const ib = b.items(def.context);
-                const added = [...ib.entries()].filter(([k]) => !ia.has(k)).map(([key, i]) => ({ key, label: i.label, attributes: visible(i.attributes) }));
-                const removed = [...ia.entries()].filter(([k]) => !ib.has(k)).map(([key, i]) => ({ key, label: i.label, attributes: visible(i.attributes) }));
-                const changed = [...ib.entries()]
-                    .filter(([k]) => ia.has(k))
-                    .map(([key, i]) => {
-                        const before = ia.get(key).attributes;
-                        const fields = def.fields
-                            .filter((f) => !hidden.has(f.key) && !same(before?.[f.key], i.attributes?.[f.key]))
-                            .map((f) => ({ field: f.key, label: f.label, from: before?.[f.key] ?? null, to: i.attributes?.[f.key] ?? null }));
-                        return { key, label: i.label, fields };
-                    })
-                    .filter((c) => c.fields.length);
-
-                const labelSource = [
-                    ...added.map((x) => x.attributes),
-                    ...removed.map((x) => x.attributes),
-                    ...changed.flatMap((c) => c.fields.flatMap((f) => [{ [f.field]: f.from }, { [f.field]: f.to }])),
-                ];
-                return {
-                    context: def.context,
-                    title: def.title,
-                    changed: answers.length > 0 || !!notApplicable || added.length > 0 || removed.length > 0 || changed.length > 0,
-                    answers,
-                    notApplicable,
-                    items: { added, removed, changed },
-                    catalogLabels: await this.labels(def, labelSource),
-                };
-            }),
-        );
-        return { from: this.versionView(from), to: this.versionView(to), contexts };
-    }
-
-    /** Contenido crudo de una versión indexado para comparar (clave estable por contexto). */
-    private async versionContent(versionId: string) {
-        const [answers, states, records, lans, links] = await Promise.all([
-            this.answers.findBy({ versionId }),
-            this.states.findBy({ versionId }),
-            this.records.find({ where: { versionId }, relations: { equipment: true } }),
-            this.lans.findBy({ versionId }),
-            this.links.findBy({ versionId }),
-        ]);
-        type Entry = { label: string; attributes: Record<string, any> };
-        const items = (context: InventoryContext): Map<string, Entry> => {
-            const map = new Map<string, Entry>();
-            if (context === InventoryContext.RED_LAN) {
-                // Agregados sin identidad propia: categoría + estado (con ordinal si se repite)
-                for (const l of lans) {
-                    const base = `${l.attributes?.categoryId ?? ''}|${l.attributes?.statusId ?? ''}`;
-                    let key = base;
-                    for (let n = 2; map.has(key); n++) key = `${base}#${n}`;
-                    map.set(key, { label: 'Agregado LAN', attributes: l.attributes });
-                }
-            } else if (context === InventoryContext.SERVICIOS_INTERNET) {
-                for (const l of links) map.set(l.linkIdentifier, { label: l.linkIdentifier, attributes: l.attributes });
-            } else {
-                for (const r of records.filter((x) => x.context === context)) map.set(r.equipmentId, { label: r.equipment.code, attributes: r.attributes });
-            }
-            return map;
-        };
-        return { answers, states, items };
-    }
-
-    /** INI-01: indicadores calculados solo sobre unidades autorizadas. */
-    async dashboard(user: AuthUser, unitId?: string) {
-        const scope = scopedUnitIds(user);
-        if (unitId) assertUnitAccess(user, unitId);
-        const unitIds = unitId ? [unitId] : scope;
-        if (unitIds !== null && !unitIds.length) return { inventoriesByStatus: {}, equipmentByContext: {}, averageProgress: 0, units: 0 };
-
-        const vq = this.versions
-            .createQueryBuilder('v')
-            .innerJoin(InventoryORM, 'i', 'i.draft_version_id = v.id OR (i.draft_version_id IS NULL AND i.current_version_id = v.id)')
-            .select('v.status', 'status')
-            .addSelect('COUNT(*)', 'count')
-            .addSelect('AVG(v.progress)', 'avg')
-            .groupBy('v.status');
-        if (unitIds) vq.where('v.unit_id IN (:...unitIds)', { unitIds });
-        const byStatus = await vq.getRawMany();
-
-        const eq = this.equipment.createQueryBuilder('e').select('e.context', 'context').addSelect('COUNT(*)', 'count').groupBy('e.context');
-        if (unitIds) eq.where('e.unit_id IN (:...unitIds)', { unitIds });
-        const byContext = await eq.getRawMany();
-
-        const totalInv = byStatus.reduce((s, r) => s + Number(r.count), 0);
-        const avg = totalInv ? byStatus.reduce((s, r) => s + Number(r.avg) * Number(r.count), 0) / totalInv : 0;
-        return {
-            units: unitIds ? unitIds.length : null,
-            inventoriesByStatus: Object.fromEntries(byStatus.map((r) => [r.status, Number(r.count)])),
-            equipmentByContext: Object.fromEntries(byContext.map((r) => [r.context, Number(r.count)])),
-            averageProgress: Math.round(avg * 100) / 100,
-        };
-    }
-
-    // ---------------------------------------------------------------- helpers
-
-    async validateAttributes(def: ContextDefinition, input: Record<string, any>) {
-        const { clean, errors } = sanitizeAttributes(def, input);
-        const items = await this.catalog.itemsByIds(catalogIdsOf(def, clean));
-        const all: FieldError[] = [...errors, ...validateCatalogRefs(def, clean, items)];
-        if (all.length) throw new RpcBadRequestException(InventoryErrors.ATTRIBUTES_INVALID, all);
-        return clean;
-    }
-
-    async enabledDefinition(unitId: string, context: InventoryContext) {
-        const def = getContextDefinition(context);
-        if (!def) throw new RpcBadRequestException('Contexto no reconocido');
-        const enabled = await this.organization.enabledContexts(unitId);
-        if (!enabled.includes(context)) throw new RpcUnprocessableException(InventoryErrors.CONTEXT_DISABLED);
-        return def;
-    }
-
-    /** INV-06 AW: el enlace asociado debe existir en Servicios de Internet (INV-08) de la misma versión. */
-    async assertLinkRefs(em: EntityManager, versionId: string, def: ContextDefinition, rows: Record<string, any>[]) {
-        const refs = rows.flatMap((r) => linkRefsOf(def, r));
-        if (!refs.length) return;
-        const known = new Set((await em.findBy(InternetLinkORM, { versionId })).map((l) => l.linkIdentifier));
-        const errors: FieldError[] = refs
-            .filter((r) => !known.has(r.value))
-            .map((r) => ({ field: r.field.key, label: r.field.label, cause: `"${r.value}" no es un enlace registrado en Servicios de Internet` }));
-        if (errors.length) throw new RpcBadRequestException(InventoryErrors.INTERNET_LINK_UNKNOWN, errors);
-    }
-
-    /** Al cambiar la identificación de un enlace, los firewalls del borrador que lo referencian se actualizan. */
-    private async renameLinkRefs(em: EntityManager, versionId: string, from: string, to: string) {
-        for (const def of INVENTORY_CONTEXTS) {
-            for (const f of def.fields.filter((x) => x.type === 'internet-link')) {
-                await em
-                    .createQueryBuilder()
-                    .update(EquipmentRecordORM)
-                    .set({ attributes: () => `jsonb_set(attributes, '{${f.key}}', to_jsonb(CAST(:to AS text)))` })
-                    .where('version_id = :versionId AND context = :context', { versionId, context: def.context })
-                    .andWhere(`attributes->>'${f.key}' = :from`, { from })
-                    .setParameter('to', to)
-                    .execute();
-            }
+                ),
+            );
+            return await this.inventoryRepository.transaction((transaction) =>
+                this.persistEquipment(transaction, { unitId: data.unitId, definition, rows, rowVersion: data.rowVersion, origin }, context),
+            );
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'createGrouped');
         }
     }
 
-    private async labels(def: ContextDefinition, attrs: Record<string, any>[]) {
-        const items = await this.catalog.itemsByIds(attrs.flatMap((a) => catalogIdsOf(def, a)));
-        return Object.fromEntries(Object.values(items).map((i) => [i.id, i.name]));
+    // Inserta bienes ya validados en el borrador: un id invariable por código (RN-08/09/11)
+    async persistEquipment(transaction: InventoryTransaction, batch: EquipmentBatch, context: RequestContext): Promise<PersistedEquipment> {
+        const actor = assertUnitAccess(context, batch.unitId, LOCATION, 'persistEquipment');
+        const { definition } = batch;
+        // RN-15: sin permiso sensible no se graban campos sensibles
+        const rows = hasPermission(context, INVENTORY_SENSITIVE_PERMISSION)
+            ? batch.rows
+            : batch.rows.map((row) => stripSensitive(row, SENSITIVE_FIELDS[definition.context]));
+        const codes = rows.map((row) => String(row.code));
+
+        const draft = await this.draftService.lockEditable(transaction, batch.unitId, batch.rowVersion);
+        const gate = definition.equipmentEnabledWhen;
+        if (gate && (await transaction.findAnswer(draft.id, gate.question))?.answer !== gate.answer) {
+            throw rpcError(ErrorMessage.FIREWALL_DISABLED, LOCATION, 'persistEquipment');
+        }
+        const taken = await transaction.findEquipmentByCodes(batch.unitId, codes);
+        if (taken.length)
+            throw rpcError(ErrorMessage.DUPLICATE_CODE, LOCATION, 'persistEquipment', { codes: taken.map((equipment) => equipment.code) });
+        await this.assertLinkRefs(transaction, draft.id, definition, rows);
+
+        const created: PersistedEquipment['created'] = [];
+        for (const attributes of rows) {
+            const equipment = await transaction.createEquipment({
+                unitId: batch.unitId,
+                context: definition.context,
+                ownerId: String(attributes.ownerId),
+                code: String(attributes.code),
+                origin: batch.origin,
+                createdBy: actor.sub,
+            });
+            const id = await transaction.createRecord({
+                versionId: draft.id,
+                equipmentId: equipment.id,
+                context: definition.context,
+                attributes,
+                updatedBy: actor.sub,
+            });
+            created.push({ id, equipmentId: equipment.id, code: equipment.code });
+        }
+        const rowVersion = await this.draftService.touch(transaction, draft);
+        const action = batch.origin === 'IMPORTACION' ? 'EQUIPMENT_IMPORTED' : created.length > 1 ? 'EQUIPMENT_CREATED_GROUPED' : 'EQUIPMENT_CREATED';
+        void this.audit(
+            context.requestId,
+            actor,
+            batch.unitId,
+            action,
+            'equipment',
+            created.length === 1 ? created[0].equipmentId : undefined,
+            undefined,
+            {
+                context: definition.context,
+                codes,
+            },
+        );
+        return { rowVersion, created, quantity: created.length };
     }
 
-    versionView(v: InventoryVersionORM) {
-        return {
-            id: v.id,
-            unitId: v.unitId,
-            number: v.number,
-            status: v.status,
-            progress: v.progress,
-            rowVersion: v.rowVersion,
-            basedOnVersionId: v.basedOnVersionId,
-            createdAt: v.createdAt,
-            updatedAt: v.updatedAt,
-            createdByUsername: v.createdByUsername,
-            submittedAt: v.submittedAt,
-            submittedByUsername: v.submittedByUsername,
-            reviewedAt: v.reviewedAt,
-            reviewedByUsername: v.reviewedByUsername,
-        };
+    // Actualiza las características de un equipo en el borrador; su id no cambia (RN-08)
+    async updateEquipment(data: UpdateEquipmentDto, context: RequestContext): Promise<{ rowVersion: number }> {
+        try {
+            const actor = assertUnitAccess(context, data.unitId, LOCATION, 'updateEquipment');
+            return await this.inventoryRepository.transaction(async (transaction) => {
+                const draft = await this.draftService.lockEditable(transaction, data.unitId, data.rowVersion);
+                const record = await transaction.findRecord(data.recordId, draft.id);
+                if (!record) throw rpcError(ErrorMessage.RECORD_NOT_FOUND, LOCATION, 'updateEquipment');
+                const definition = getContextDefinition(record.context);
+
+                // Campos sensibles: sin permiso se conservan los valores existentes
+                const incoming = hasPermission(context, INVENTORY_SENSITIVE_PERMISSION)
+                    ? data.attributes
+                    : stripSensitive(data.attributes, SENSITIVE_FIELDS[record.context]);
+                const attributes = await this.catalogLookup.validAttributes(definition, { ...record.attributes, ...incoming }, context.requestId);
+                await this.assertLinkRefs(transaction, draft.id, definition, [attributes]);
+
+                const code = String(attributes.code);
+                if (code !== record.equipment.code) {
+                    const [taken] = await transaction.findEquipmentByCodes(data.unitId, [code]);
+                    if (taken && taken.id !== record.equipmentId)
+                        throw rpcError(ErrorMessage.DUPLICATE_CODE, LOCATION, 'updateEquipment', { codes: [code] });
+                }
+                await transaction.updateEquipment(record.equipmentId, { code, ownerId: String(attributes.ownerId) });
+                await transaction.updateRecordAttributes(record.id, attributes, actor.sub);
+                const rowVersion = await this.draftService.touch(transaction, draft);
+                void this.audit(
+                    context.requestId,
+                    actor,
+                    data.unitId,
+                    'EQUIPMENT_UPDATED',
+                    'equipment',
+                    record.equipmentId,
+                    record.attributes,
+                    attributes,
+                );
+                return { rowVersion };
+            });
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'updateEquipment');
+        }
+    }
+
+    // INV-05: reemplaza el conjunto de agregados LAN del borrador
+    async saveLan(data: UpdateLanDto, context: RequestContext): Promise<{ rowVersion: number }> {
+        try {
+            const actor = assertUnitAccess(context, data.unitId, LOCATION, 'saveLan');
+            const definition = await this.enabledDefinition(data.unitId, InventoryContext.RED_LAN, context.requestId);
+            const aggregates = await Promise.all(
+                data.aggregates.map((aggregate) => this.catalogLookup.validAttributes(definition, aggregate, context.requestId)),
+            );
+            return await this.inventoryRepository.transaction(async (transaction) => {
+                const draft = await this.draftService.lockEditable(transaction, data.unitId, data.rowVersion);
+                await transaction.replaceLanAggregates(draft.id, aggregates);
+                const rowVersion = await this.draftService.touch(transaction, draft);
+                void this.audit(context.requestId, actor, data.unitId, 'LAN_SAVED', 'inventory_version', draft.id, undefined, { aggregates });
+                return { rowVersion };
+            });
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'saveLan');
+        }
+    }
+
+    // INV-08: alta o edición de un enlace (identificación única por unidad)
+    async saveInternetLink(data: UpdateInternetLinkDto, context: RequestContext): Promise<{ id: string; rowVersion: number }> {
+        try {
+            const actor = assertUnitAccess(context, data.unitId, LOCATION, 'saveInternetLink');
+            const definition = await this.enabledDefinition(data.unitId, InventoryContext.SERVICIOS_INTERNET, context.requestId);
+            return await this.inventoryRepository.transaction(async (transaction) => {
+                const draft = await this.draftService.lockEditable(transaction, data.unitId, data.rowVersion);
+                const existing = data.linkId ? await transaction.findInternetLink(data.linkId, draft.id) : null;
+                if (data.linkId && !existing) throw rpcError(ErrorMessage.RECORD_NOT_FOUND, LOCATION, 'saveInternetLink');
+                const incoming = hasPermission(context, INVENTORY_SENSITIVE_PERMISSION)
+                    ? data.attributes
+                    : stripSensitive(data.attributes, SENSITIVE_FIELDS[definition.context]);
+                const attributes = await this.catalogLookup.validAttributes(
+                    definition,
+                    { ...(existing?.attributes ?? {}), ...incoming },
+                    context.requestId,
+                );
+                const identifier = typeof attributes.linkIdentifier === 'string' ? attributes.linkIdentifier : '';
+                if (!identifier) throw rpcError(ErrorMessage.LINK_IDENTIFIER_REQUIRED, LOCATION, 'saveInternetLink');
+
+                const duplicate = (await transaction.findInternetLinks(draft.id)).find((link) => link.linkIdentifier === identifier);
+                if (duplicate && duplicate.id !== existing?.id) throw rpcError(ErrorMessage.DUPLICATE_LINK, LOCATION, 'saveInternetLink');
+                let id: string;
+                if (existing) {
+                    id = existing.id;
+                    await transaction.updateInternetLink(existing.id, identifier, attributes);
+                    // Los firewalls del borrador que referencian el enlace siguen apuntando a él
+                    if (existing.linkIdentifier !== identifier)
+                        await transaction.renameLinkReferences(draft.id, linkReferenceFields(), existing.linkIdentifier, identifier);
+                } else {
+                    id = (await transaction.createInternetLink(draft.id, identifier, attributes)).id;
+                }
+                const rowVersion = await this.draftService.touch(transaction, draft);
+                void this.audit(
+                    context.requestId,
+                    actor,
+                    data.unitId,
+                    existing ? 'INTERNET_LINK_UPDATED' : 'INTERNET_LINK_CREATED',
+                    'internet_link',
+                    id,
+                    existing?.attributes,
+                    attributes,
+                );
+                return { id, rowVersion };
+            });
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'saveInternetLink');
+        }
+    }
+
+    // INV-00: enviar a revisión; se bloquea el envío incompleto
+    async submit(data: CreateSubmissionDto, context: RequestContext): Promise<VersionView> {
+        try {
+            const actor = assertUnitAccess(context, data.unitId, LOCATION, 'submit');
+            const enabled = await this.organizationDirectory.findEnabledContexts(data.unitId, context.requestId);
+            return await this.inventoryRepository.transaction(async (transaction) => {
+                const draft = await this.draftService.lockEditable(transaction, data.unitId, data.rowVersion);
+                const result = await this.progressService.compute(draft.id, enabled, context.requestId);
+                const incomplete = result.contexts.filter((item) => item.enabled && item.pending.length);
+                if (incomplete.length) {
+                    throw rpcError(
+                        ErrorMessage.INCOMPLETE,
+                        LOCATION,
+                        'submit',
+                        incomplete.map((item) => ({ context: item.context, title: item.title, pending: item.pending })),
+                    );
+                }
+                await transaction.updateVersion(draft.id, {
+                    status: InventoryVersionStatus.PENDIENTE_REVISION,
+                    enabledContexts: enabled,
+                    progress: result.progress,
+                    submitted: { by: actor.sub, username: actor.username },
+                });
+                void this.audit(context.requestId, actor, data.unitId, 'INVENTORY_SUBMITTED', 'inventory_version', draft.id, undefined, {
+                    number: draft.number,
+                });
+                return toVersionView(await transaction.getVersion(draft.id));
+            });
+        } catch (error) {
+            throw toRpcException(error, LOCATION, 'submit');
+        }
+    }
+
+    // Definición del contexto, que debe estar habilitado para la unidad
+    async enabledDefinition(unitId: string, context: InventoryContext, requestId: string): Promise<ContextDefinition> {
+        const enabled = await this.organizationDirectory.findEnabledContexts(unitId, requestId);
+        if (!enabled.includes(context)) throw rpcError(ErrorMessage.CONTEXT_DISABLED, LOCATION, 'enabledDefinition');
+        return getContextDefinition(context);
+    }
+
+    // INV-06 AW: el enlace asociado debe existir en Servicios de Internet (INV-08) de la misma versión
+    private async assertLinkRefs(
+        transaction: InventoryTransaction,
+        versionId: string,
+        definition: ContextDefinition,
+        rows: Attributes[],
+    ): Promise<void> {
+        const references = rows.flatMap((row) => linkRefsOf(definition, row));
+        if (!references.length) return;
+        const known = new Set((await transaction.findInternetLinks(versionId)).map((link) => link.linkIdentifier));
+        const errors: FieldError[] = references
+            .filter((reference) => !known.has(reference.value))
+            .map((reference) => ({
+                field: reference.field.key,
+                label: reference.field.label,
+                cause: `"${reference.value}" no es un enlace registrado en Servicios de Internet`,
+            }));
+        if (errors.length) throw rpcError(ErrorMessage.INTERNET_LINK_UNKNOWN, LOCATION, 'assertLinkRefs', errors);
+    }
+
+    private audit(
+        requestId: string,
+        actor: AuthUser,
+        unitId: string,
+        action: string,
+        entity: string,
+        entityId: string | undefined,
+        before: Record<string, unknown> | undefined,
+        after: Record<string, unknown>,
+    ): Promise<void> {
+        return this.auditLog.record(requestId, {
+            action,
+            entity,
+            entityId,
+            unitId,
+            actorId: actor.sub,
+            actorUsername: actor.username,
+            before,
+            after,
+        });
     }
 }
+
+// Campos de todos los contextos que referencian un enlace de Servicios de Internet
+const linkReferenceFields = (): { context: InventoryContext; field: string }[] =>
+    INVENTORY_CONTEXTS.flatMap((definition) =>
+        definition.fields.filter((field) => field.type === 'internet-link').map((field) => ({ context: definition.context, field: field.key })),
+    );

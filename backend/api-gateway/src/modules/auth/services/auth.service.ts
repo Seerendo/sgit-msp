@@ -1,7 +1,6 @@
 import { Injectable } from '@nestjs/common';
 
-import { SecurityPattern } from 'lib/modules/proxy';
-import { AuthUser } from 'lib/shared';
+import type { RequestContext } from 'lib/context/request-context';
 
 import { MsClientService } from '../../common/services/ms-client.service';
 
@@ -9,11 +8,11 @@ import { MsClientService } from '../../common/services/ms-client.service';
 export class AuthService {
     constructor(private readonly ms: MsClientService) {}
 
-    me(user: AuthUser) {
-        return this.ms.send(this.ms.security, SecurityPattern.SEC_GET_PROFILE_ME, {}, user);
+    me(requestContext: RequestContext) {
+        return this.ms.send('SECURITY', 'GET_CURRENT_USER', {}, requestContext);
     }
 
-    startSession(user: AuthUser) {
-        return this.ms.send(this.ms.security, SecurityPattern.SEC_SESSION_START, {}, user);
+    startSession(requestContext: RequestContext) {
+        return this.ms.send('SECURITY', 'CREATE_SESSION', {}, requestContext);
     }
 }
