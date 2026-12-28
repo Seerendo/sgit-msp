@@ -15,10 +15,8 @@ services:
       API_GATEWAY_PORT: 3000
       # Fijo: es la ruta que reparte el proxy (frontend/proxy/nginx.conf)
       PREFIX_API: sgit/api
-      APP_CORS: ${PUBLIC_URL:-http://${SERVER_HOST:-localhost}:${FRONTEND_PORT:-4000}}
-      # KEYCLOAK_URL es la dirección interna (red de Docker); KEYCLOAK_ISSUER, la pública que va en los tokens
-      KEYCLOAK_URL: http://keycloak:8080
-      KEYCLOAK_ISSUER: ${PUBLIC_URL:-http://${SERVER_HOST:-localhost}:${FRONTEND_PORT:-4000}}/auth/realms/${KEYCLOAK_REALM:-sgit}
+      # El navegador entra siempre por el proxy (mismo origen): no hace falta configurar CORS ni la dirección pública.
+      KEYCLOAK_URL: http://keycloak:8080/auth
       KEYCLOAK_REALM: ${KEYCLOAK_REALM:-sgit}
       KEYCLOAK_AUDIENCE: ${KEYCLOAK_AUDIENCE:-sgit-api}
       IDENTITY_CACHE_SECONDS: ${IDENTITY_CACHE_SECONDS:-30}

@@ -1,6 +1,6 @@
 # SGIT-MSP completo: base de datos, Keycloak, correo de pruebas, 6 servicios del backend y frontend.
 #
-#   cp .env.example .env      (editar SERVER_HOST y las contraseñas)
+#   cp .env.example .env      (editar las contraseñas)
 #   docker compose up -d --build
 #
 # Todas las variables se leen de este .env; los .env de cada carpeta solo se usan al levantarla por separado.

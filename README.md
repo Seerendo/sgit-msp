@@ -70,11 +70,11 @@ cd sgit-msp
 cp .env.example .env
 ```
 
-**Paso 3. Editar `.env`.** Lo mínimo es:
+**Paso 3. Completar `.env`.** No se configura ninguna dirección: el sistema usa la misma con la que se entra, sea IP o
+dominio, con HTTP o HTTPS.
 
 | Variable | Qué poner |
 |---|---|
-| `SERVER_HOST` | IP o dominio del servidor, sin `http://` ni puerto. Ejemplo: `192.168.1.50` |
 | `FRONTEND_PORT` | El puerto con el que se entra al sistema, si no es el 4000 |
 | `DB_PASS` | Contraseña propia para PostgreSQL |
 | `KEYCLOAK_ADMIN_PASSWORD` | Contraseña propia para la consola de Keycloak |
@@ -107,26 +107,23 @@ la primera vez; mientras tanto, `ms-security` registra avisos de "Keycloak no di
 
 | Qué | Dirección |
 |---|---|
-| Sistema | `http://SERVER_HOST:4000` |
-| Documentación de la API (Swagger) | `http://SERVER_HOST:4000/docs` |
-| Consola de Keycloak | `http://SERVER_HOST:4000/auth`, con `KEYCLOAK_ADMIN_USER` y `KEYCLOAK_ADMIN_PASSWORD` |
+| Sistema | `http://SERVIDOR:4000` |
+| Documentación de la API (Swagger) | `http://SERVIDOR:4000/docs` |
+| Consola de Keycloak | `http://SERVIDOR:4000/auth`, con `KEYCLOAK_ADMIN_USER` y `KEYCLOAK_ADMIN_PASSWORD` |
 
-### Actualizar desde una versión con tres puertos
+### Actualizar desde una versión anterior
 
-Las versiones anteriores abrían también los puertos de la API y de Keycloak. Se actualiza sin perder datos y con el mismo
-`.env`: `SERVER_HOST` y `FRONTEND_PORT` siguen valiendo, y las demás URL (`FRONTEND_URL`, `KEYCLOAK_PUBLIC_URL`,
-`KEYCLOAK_ISSUER`, `APP_CORS`, `NEXT_PUBLIC_*`) y `PREFIX_API` se ignoran y se pueden borrar.
+Los datos se conservan y el `.env` existente sirve: las variables de direcciones (`SERVER_HOST`, `FRONTEND_URL`,
+`KEYCLOAK_PUBLIC_URL`, `KEYCLOAK_ISSUER`, `APP_CORS`, `NEXT_PUBLIC_*`) ya no se usan y se pueden borrar.
 
 ```bash
 git pull
 docker compose up -d --build
 ```
 
-Si se levanta por carpetas, hay que añadir `SERVER_HOST` y `FRONTEND_PORT` a `backend/api-gateway/.env`.
-
 ## 3. Primer ingreso
 
-1. Abrir `http://SERVER_HOST:4000` y pulsar **Ingresar**.
+1. Abrir `http://SERVIDOR:4000` y pulsar **Ingresar**.
 2. Entrar con `SEED_ADMIN_USERNAME` y `SEED_ADMIN_PASSWORD`.
 3. Keycloak pide una contraseña nueva: mínimo 10 caracteres con mayúscula, minúscula, número y símbolo.
 4. En **Administración → Usuarios** se crean los demás usuarios, su perfil y sus unidades. Cada uno nace con una contraseña
@@ -161,52 +158,37 @@ docker compose up -d --build ms-inventory
 
 ### Opción B: cada carpeta por separado
 
-Todas las partes van en el mismo servidor y comparten la red `sgit-net`. En cada carpeta se copia `.env.example` como
-`.env` y se edita. Orden recomendado:
-
-**1. Infraestructura** (PostgreSQL, Keycloak y Mailpit)
+En cada carpeta son los mismos tres pasos: copiar, completar y levantar.
 
 ```bash
-cd backend
 cp .env.example .env
+docker compose up -d --build
+```
+
+Con dos carpetas funciona todo el sistema:
+
+| Carpeta | Qué levanta |
+|---|---|
+| `backend` | Base de datos, Keycloak, correo de pruebas y los 6 servicios |
+| `frontend` | Interfaz y proxy de entrada |
+
+Para levantar los servicios uno por uno, en `backend` se inicia solo la infraestructura y después se entra a cada carpeta
+(`api-gateway`, `ms-security`, `ms-organization`, `ms-catalog`, `ms-inventory`, `ms-audit`, `frontend`):
+
+```bash
 docker compose up -d db keycloak keycloak-config mailpit
 ```
 
-**2. Microservicios**, empezando por `ms-audit`. Repetir en `ms-organization`, `ms-catalog`, `ms-inventory` y `ms-security`:
+El orden no importa: cada servicio reintenta hasta que encuentra lo que necesita. Todo va en el mismo servidor. Solo las
+contraseñas que se cambien deben ser iguales en cada carpeta donde aparecen:
 
-```bash
-cd backend/ms-audit
-cp .env.example .env
-docker compose up -d --build
-```
-
-**3. API Gateway**
-
-```bash
-cd backend/api-gateway
-cp .env.example .env
-docker compose up -d --build
-```
-
-**4. Frontend y proxy de entrada**
-
-```bash
-cd frontend
-cp .env.example .env
-docker compose up -d --build
-```
-
-Estos valores deben coincidir entre carpetas:
-
-| Valor | Dónde se repite |
+| Variable | Dónde se repite |
 |---|---|
 | `DB_USER`, `DB_PASS`, `DB_NAME` | `backend/.env` y los 5 microservicios |
 | `KEYCLOAK_ADMIN_CLIENT_SECRET` | `backend/.env` y `ms-security/.env` |
-| `SERVER_HOST` | `backend/.env` y `api-gateway/.env` |
-| `FRONTEND_PORT` | `backend/.env`, `api-gateway/.env` y `frontend/.env` |
+| `SEED_ADMIN_*` | `backend/.env` y `ms-security/.env` |
 
-El aviso "Found orphan containers" es normal al trabajar por carpetas. **No usar `--remove-orphans`**: borraría los
-contenedores de las demás partes.
+**No usar `--remove-orphans`**: borraría los contenedores de las demás carpetas.
 
 ## 5. Variables de entorno
 
@@ -214,7 +196,7 @@ Cada `.env.example` explica todas sus variables. Resumen de cuándo surte efecto
 
 | Variables | Cómo aplicar el cambio |
 |---|---|
-| `SERVER_HOST`, `FRONTEND_PORT`, `PUBLIC_URL` | `docker compose up -d` (no hace falta recompilar) |
+| `FRONTEND_PORT` | `docker compose up -d` (no hace falta recompilar) |
 | `IDENTITY_CACHE_SECONDS`, `DB_LOGGING`, `SEED_DEMO_DATA`, puertos internos | `docker compose up -d` |
 | `KEYCLOAK_ADMIN_CLIENT_SECRET` | `docker compose up -d` (se actualiza también en Keycloak) |
 | `DB_USER`, `DB_PASS`, `DB_NAME`, `KEYCLOAK_ADMIN_USER`, `KEYCLOAK_ADMIN_PASSWORD` | Solo al crear los datos por primera vez. Después hay que cambiarlas también dentro de PostgreSQL o Keycloak |
@@ -269,18 +251,21 @@ Guardar también una copia del `.env` en un lugar seguro: no está en el reposit
 
 ## 8. Usar HTTPS
 
-**Sin HTTPS**, contraseñas y tokens viajan sin cifrar: usarlo solo en una red interna de confianza.
+No hay que cambiar nada en SGIT. Se pone delante de `FRONTEND_PORT` un proxy con el certificado (Caddy, Nginx, Traefik) y se
+entra por la dirección `https://`. HTTP y HTTPS pueden convivir.
 
-Para HTTPS se necesita un proxy con certificado (Nginx, Traefik, Caddy) delante de `FRONTEND_PORT`, que envíe la cabecera
-`X-Forwarded-Proto: https`. Esta configuración aún no se ha probado con el proyecto. En `.env` se indica la dirección
-completa, sin barra final:
+Caddy funciona sin más ajustes. Con Nginx hay que reenviar la dirección original:
 
-```bash
-PUBLIC_URL=https://sgit.ejemplo.gob.ec
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:4000;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 16m;
+}
 ```
 
-Después, `docker compose up -d`. `PUBLIC_URL` también se usa si se publica en el puerto 80 (`http://192.168.1.50`), porque
-el navegador omite ese puerto en la dirección.
+**Sin HTTPS**, contraseñas y tokens viajan sin cifrar: usarlo solo en una red interna de confianza.
 
 ## 9. Problemas frecuentes
 
@@ -288,10 +273,8 @@ el navegador omite ese puerto en la dirección.
 |---|---|
 | "Web Crypto API is not available" al entrar por IP | Versión anterior del frontend: `git pull` y `docker compose up -d --build frontend`. Si sigue, recargar el navegador sin caché |
 | "Cannot POST /sgit/api/auth/session" | Versión anterior con tres puertos: el frontend llamaba a otra aplicación o a otro prefijo. `git pull` y `docker compose up -d --build` |
-| "Invalid parameter: redirect_uri" | La dirección abierta no es la configurada. Entrar con `SERVER_HOST` y `FRONTEND_PORT` tal como están en `.env`, y revisar `docker compose logs keycloak-config` |
-| El login lleva a `localhost` | Falta cambiar `SERVER_HOST`. Después, `docker compose up -d` |
+| "Invalid parameter: redirect_uri" | Keycloak no terminó de configurarse: `docker compose logs keycloak-config`. Con un proxy HTTPS propio, revisar que reenvíe `Host` y `X-Forwarded-Proto` ([sección 8](#8-usar-https)) |
 | `502 Bad Gateway` | El servicio de destino está arrancando o detenido: `docker compose ps -a`. Keycloak puede tardar un par de minutos |
-| Entra a Keycloak, pero la API responde 401 | Al levantar por carpetas, `SERVER_HOST` o `FRONTEND_PORT` difieren entre `backend/.env` y `api-gateway/.env` |
 | "Su cuenta no está habilitada" | La cuenta existe en Keycloak, pero no en SGIT o está inactiva. Crearla o activarla en Administración → Usuarios |
 | `password authentication failed` en los logs | `DB_PASS` no es la contraseña con la que se creó la base |
 | `keycloak-config` termina con error de acceso | `KEYCLOAK_ADMIN_PASSWORD` no es la contraseña con la que se creó Keycloak |
@@ -339,4 +322,4 @@ En desarrollo no hay proxy: `frontend/.env` debe tener las `NEXT_PUBLIC_*` de `.
 - Con `SEED_DEMO_DATA=true` se crea una jerarquía `[DEMO]` (DP → OT → establecimiento) para pruebas; no corresponde al catálogo oficial.
 
 Configuración del frontend en desarrollo: `frontend/.env` o `.env.local` (ver `.env.example`): `NEXT_PUBLIC_API_URL` y `NEXT_PUBLIC_KEYCLOAK_*`.
-El origen del frontend debe estar en `APP_CORS` del backend y en los *redirect URIs* del cliente `sgit-web` del realm.
+En desarrollo, el origen del frontend debe estar en `APP_CORS` de `backend/api-gateway/.env`.

@@ -52,10 +52,11 @@ services:
       KC_DB_URL: jdbc:postgresql://db:5432/keycloak
       KC_DB_USERNAME: ${DB_USER:-sgit}
       KC_DB_PASSWORD: ${DB_PASS:-sgit}
-      # Dirección pública (la que abre el navegador): es el emisor (iss) de los tokens aunque el backend use la red interna
-      KC_HOSTNAME: ${PUBLIC_URL:-http://${SERVER_HOST:-localhost}:${FRONTEND_PORT:-4000}}/auth
+      # Sin dirección fija: Keycloak usa la misma con la que entra cada navegador (la informa el proxy)
+      KC_HOSTNAME_STRICT: 'false'
+      KC_HTTP_ENABLED: 'true'
+      KC_HTTP_RELATIVE_PATH: /auth
       KC_PROXY_HEADERS: xforwarded
-      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: 'true'
       KC_HEALTH_ENABLED: 'true'
       TZ: ${TZ:-America/Guayaquil}
     volumes:
@@ -65,8 +66,8 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  # Tarea única: aplica al realm la dirección del frontend y permite HTTP si la dirección pública no es https.
-  # El realm solo se importa la primera vez; esto mantiene el cliente sgit-web al día en cada "up".
+  # Tarea única: deja el realm listo para cualquier dirección, con HTTP o HTTPS, y aplica el secreto de sgit-backend.
+  # El realm solo se importa la primera vez; esto lo mantiene al día en cada "up".
   keycloak-config:
     image: quay.io/keycloak/keycloak:26.0
     container_name: sgit_keycloak_config
@@ -74,7 +75,7 @@ services:
     environment:
       KEYCLOAK_ADMIN_USER: ${KEYCLOAK_ADMIN_USER:-admin}
       KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
-      FRONTEND_URL: ${PUBLIC_URL:-http://${SERVER_HOST:-localhost}:${FRONTEND_PORT:-4000}}
+      KEYCLOAK_URL: http://keycloak:8080/auth
       # Vacío: no toca el secreto del cliente sgit-backend
       KEYCLOAK_ADMIN_CLIENT_SECRET: ${KEYCLOAK_ADMIN_CLIENT_SECRET:-}
     volumes:

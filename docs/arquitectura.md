@@ -82,9 +82,18 @@ Reglas:
 ## Entrada única (Docker)
 
 `frontend/proxy` (Nginx) es el único puerto abierto a la red y reparte por ruta: `/sgit/api` y `/docs` al gateway, `/auth` a
-Keycloak y el resto al frontend. Todo queda en el mismo origen, así que la imagen del frontend no contiene direcciones. La
-dirección pública (`PUBLIC_URL`, o `SERVER_HOST` + `FRONTEND_PORT`) solo la usan Keycloak (`KC_HOSTNAME`), el emisor que
-exige el gateway y los *redirect URIs*. En desarrollo no hay proxy y cada pieza usa su puerto.
+Keycloak y el resto al frontend. Ninguna dirección pública se configura:
+
+- El frontend llama a la API y a Keycloak en su mismo origen.
+- Keycloak arma sus enlaces con los `X-Forwarded-*` del proxy (`KC_HOSTNAME_STRICT=false`), y los *redirect URIs* de
+  `sgit-web` son relativos (`/*`): solo se puede volver al origen con el que se entró.
+- El gateway no fija el emisor: valida la firma con las claves de nuestro Keycloak, la audiencia, la vigencia y que el
+  emisor termine en `/realms/sgit`. Si se define `KEYCLOAK_ISSUER` (desarrollo), exige ese valor exacto.
+
+Consecuencia a revisar al configurar un SMTP real: los enlaces de los correos usan el `Host` de la petición. El proxy con
+HTTPS debe aceptar solo el dominio institucional, para que nadie pueda pedir un correo con un enlace a otro sitio.
+
+En desarrollo no hay proxy y cada pieza usa su puerto.
 
 ## Mapa de pantallas
 

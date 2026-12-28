@@ -23,7 +23,8 @@ const MAX_CACHE_ENTRIES = 1000;
 @Injectable()
 export class IdentityService {
     private readonly jwks: ReturnType<typeof createRemoteJWKSet>;
-    private readonly issuer: string;
+    private readonly issuer?: string;
+    private readonly realmPath: string;
     private readonly audience: string;
     private readonly ttlMs: number;
     private readonly cache = new Map<string, { user: AuthUser; expiresAt: number }>();
@@ -32,11 +33,12 @@ export class IdentityService {
         config: ConfigService,
         private readonly ms: MsClientService,
     ) {
-        this.issuer = config.get<string>('KEYCLOAK_ISSUER');
+        this.issuer = config.get<string>('KEYCLOAK_ISSUER') || undefined;
         this.audience = config.get<string>('KEYCLOAK_AUDIENCE') || 'sgit-api';
         this.ttlMs = parseInt(config.get<string>('IDENTITY_CACHE_SECONDS') || '30', 10) * 1000;
         const realm = config.get<string>('KEYCLOAK_REALM') || 'sgit';
-        // Las claves se obtienen por la URL interna; el emisor esperado es siempre el público.
+        this.realmPath = `/realms/${realm}`;
+        // Las claves se obtienen por la URL interna: solo nuestro Keycloak puede firmar un token válido.
         this.jwks = createRemoteJWKSet(new URL(`${config.get<string>('KEYCLOAK_URL')}/realms/${realm}/protocol/openid-connect/certs`));
     }
 
@@ -44,6 +46,8 @@ export class IdentityService {
         let claims: KeycloakClaims;
         try {
             ({ payload: claims } = await jwtVerify<KeycloakClaims>(token, this.jwks, { issuer: this.issuer, audience: this.audience }));
+            // Sin KEYCLOAK_ISSUER se admite cualquier dirección pública (IP, dominio, HTTP o HTTPS), pero siempre el mismo realm.
+            if (!this.issuer && !claims.iss?.endsWith(this.realmPath)) throw new Error('Emisor no válido');
         } catch {
             throw new UnauthorizedException('Sesión no válida o expirada');
         }
